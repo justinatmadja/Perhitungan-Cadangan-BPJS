@@ -1,0 +1,4294 @@
+```{r}
+library(tidyverse)
+library(MASS)
+library(broom)
+library(janitor)
+library(ggplot2)
+library(dplyr)
+library(fitdistrplus)
+library(actuar)
+library(flexsurv)  # gengamma
+library(statmod)
+library(readxl)
+library(tidyr)
+library(Metrics)
+library(purrr)
+library(tibble)
+library(gridExtra)
+```
+
+```{r}
+data_JKK <- read.csv("D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/data JKK 2015-2023.csv", check.names = TRUE)
+  
+data_JKM <- read.csv("D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/data JKM 2015-2023.csv", check.names = TRUE)
+  
+data_JHT <- read.csv("D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/data JHT 2015-2023.csv", check.names = TRUE)
+  
+data_JP <- read.csv("D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/data JP 2015-2023.csv", check.names = TRUE)
+  
+min_rows = 5
+```
+#JKK 
+Fitting Distribusi untuk Severity
+versi baru
+```{r}
+# Fungsi helper untuk ekstraksi parameter yang konsisten
+.get_parameters <- function(model_name, param_list) {
+  params <- param_list[[model_name]]
+  
+  if (model_name == "Lognormal") {
+    return(list(meanlog = params["meanlog"], sdlog = params["sdlog"]))
+  } else if (model_name == "Gamma") {
+    return(list(shape = params["shape"], rate = params["rate"]))
+  } else if (model_name == "Weibull") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "Loglogistic") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "GenGamma") {
+    return(list(mu = params["mu"], sigma = params["sigma"], Q = params["Q"]))
+  } else if (model_name == "BurrXII") {
+    return(list(shape1 = params["shape1"], shape2 = params["shape2"], scale = params["scale"]))
+  } else if (model_name == "Pareto") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "InvGaussian") {
+    return(list(mean = params["mean"], shape = params["shape"]))
+  } else if (model_name == "Exponential") {
+    return(list(rate = params["rate"]))
+  } else {
+    warning("Unknown model:", model_name)
+    return(NULL)
+  }
+}
+
+# Fungsi utama yang terintegrasi
+fit_exposure_models_integrated <- function(file_path, program_name, year_min = 2015, year_max = 2023) {
+  message("Processing: ", program_name)
+  
+  # --- Baca dan persiapkan data (konsisten dengan versi lama)
+  df <- read.csv(file_path, check.names = FALSE) %>%
+    dplyr::select(Tahun, Kasus, Klaim_Milliar) %>%
+    arrange(Tahun) %>%
+    mutate(exposure = Klaim_Milliar / Kasus * 1e6) %>%  # Sama seperti versi lama
+    filter(Tahun >= year_min & Tahun <= year_max)
+  
+  x <- df$exposure
+  x <- x[is.finite(x) & !is.na(x) & x > 0]
+  
+  if (length(x) < 5) {
+    warning("Terlalu sedikit data observasi: ", length(x))
+    return(NULL)
+  }
+  
+  cat("Data summary - N:", length(x), "Mean:", round(mean(x), 2), 
+      "SD:", round(sd(x), 2), "CV:", round(sd(x)/mean(x), 4), "\n")
+  
+  # --- STRATEGI FITTING ROBUST (gabungan versi lama dan baru)
+  fits <- list()
+  
+  # 1. LOGNORMAL - dengan fallback MOM
+  fits$Lognormal <- tryCatch({
+    fitdistrplus::fitdist(x, "lnorm", method = "mle")
+  }, error = function(e) {
+    meanlog <- log(mean(x)) - 0.5 * log(1 + (sd(x)/mean(x))^2)
+    sdlog <- sqrt(log(1 + (sd(x)/mean(x))^2))
+    list(
+      estimate = c(meanlog = meanlog, sdlog = sdlog),
+      loglik = sum(dlnorm(x, meanlog, sdlog, log = TRUE)),
+      aic = -2 * sum(dlnorm(x, meanlog, sdlog, log = TRUE)) + 4,
+      distname = "lnorm"
+    )
+  })
+  
+  # 2. GAMMA - dengan fallback MOM
+  fits$Gamma <- tryCatch({
+    fitdistrplus::fitdist(x, "gamma", method = "mle")
+  }, error = function(e) {
+    shape <- mean(x)^2 / var(x)
+    rate <- mean(x) / var(x)
+    list(
+      estimate = c(shape = shape, rate = rate),
+      loglik = sum(dgamma(x, shape = shape, rate = rate, log = TRUE)),
+      aic = -2 * sum(dgamma(x, shape = shape, rate = rate, log = TRUE)) + 4,
+      distname = "gamma"
+    )
+  })
+  
+  # 3. WEIBULL - dengan fallback MOM
+  fits$Weibull <- tryCatch({
+    fitdistrplus::fitdist(x, "weibull", method = "mle")
+  }, error = function(e) {
+    cv <- sd(x)/mean(x)
+    find_shape <- function(shape) {
+      gamma2 <- gamma(1 + 2/shape)
+      gamma1_sq <- gamma(1 + 1/shape)^2
+      return(abs(gamma2/gamma1_sq - 1 - cv^2))
+    }
+    shape_opt <- optimize(find_shape, lower = 0.1, upper = 50)$minimum
+    scale <- mean(x) / gamma(1 + 1/shape_opt)
+    list(
+      estimate = c(shape = shape_opt, scale = scale),
+      loglik = sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)),
+      aic = -2 * sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)) + 4,
+      distname = "weibull"
+    )
+  })
+  
+  # 4. EXPONENTIAL (tetap sederhana seperti versi lama)
+  fits$Exponential <- tryCatch({
+    fitdistrplus::fitdist(x, "exp")
+  }, error = function(e) NULL)
+  
+  # 5. LOGLOGISTIC
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Loglogistic <- tryCatch({
+      fitdistrplus::fitdist(x, "llogis", method = "mle")
+    }, error = function(e) {
+      log_x <- log(x)
+      shape <- pi / (sd(log_x) * sqrt(3))
+      scale <- exp(mean(log_x))
+      list(
+        estimate = c(shape = shape, scale = scale),
+        loglik = sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)),
+        aic = -2 * sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)) + 4,
+        distname = "llogis"
+      )
+    })
+  }
+  
+  # 6. BURR TYPE XII (dengan improvement error handling)
+  if (requireNamespace("actuar", quietly = TRUE) && length(x) >= 6) {
+    fits$BurrXII <- tryCatch({
+      fitdistrplus::fitdist(x, "burr", 
+                           start = list(shape1 = 2, shape2 = 2, scale = median(x)),
+                           method = "mle", lower = c(0.1, 0.1, min(x)*0.5),
+                           control = list(maxit = 1000))
+    }, error = function(e) {
+      message("Burr fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 7. INVERSE GAUSSIAN
+  if (requireNamespace("statmod", quietly = TRUE)) {
+    fits$InvGaussian <- tryCatch({
+      mu0 <- mean(x)
+      lam0 <- if (var(x) > 0) mu0^3/var(x) else mu0^3
+      fitdistrplus::fitdist(x, "invgauss", 
+                           start = list(mean = mu0, shape = lam0),
+                           method = "mle")
+    }, error = function(e) {
+      message("InvGaussian fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 8. PARETO
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Pareto <- tryCatch({
+      start_scale <- max(min(x)*0.9, .Machine$double.eps)
+      fitdistrplus::fitdist(x, "pareto", 
+                           start = list(shape = 1.5, scale = start_scale),
+                           method = "mle")
+    }, error = function(e) {
+      message("Pareto fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 9. GENERALIZED GAMMA (dengan flexsurv - seperti versi lama tapi lebih robust)
+  if (requireNamespace("flexsurv", quietly = TRUE)) {
+    fits$GenGamma <- tryCatch({
+      ff <- flexsurv::flexsurvreg(Surv(x) ~ 1, dist = "gengamma", 
+                                  method = "BFGS",
+                                  control = list(maxit = 1000, reltol = 1e-6))
+      list(
+        estimate = c(mu = coef(ff)["mu"], sigma = exp(coef(ff)["sigma"]), Q = coef(ff)["Q"]),
+        loglik = ff$loglik,
+        aic = AIC(ff),
+        distname = "gengamma"
+      )
+    }, error = function(e) {
+      message("GenGamma fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # Filter NULL results
+  fits_clean <- fits[!vapply(fits, is.null, logical(1))]
+  
+  if (length(fits_clean) == 0) {
+    warning("Tidak ada distribusi yang berhasil di-fit")
+    return(NULL)
+  }
+  
+  cat("Berhasil fitting", length(fits_clean), "distribusi\n")
+  
+  # --- EVALUASI MODEL (konsisten dengan versi lama)
+  aic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    AIC = sapply(fits_clean, function(f) f$aic)
+  )
+  
+  # Hitung BIC seperti versi lama
+  bic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    BIC = sapply(fits_clean, function(f) {
+      k <- length(f$estimate)
+      n <- length(x)
+      -2 * f$loglik + k * log(n)
+    })
+  )
+  
+  # Gabungkan AIC dan BIC
+  res_expanded <- left_join(aic_tbl, bic_tbl, by = c("Program", "Model"))
+  
+  # --- EKSTRAKSI PARAMETER dengan penamaan yang konsisten
+  extract_params <- function(model_name) {
+    f <- fits_clean[[model_name]]
+    if (!is.null(f)) {
+      return(as.list(f$estimate))
+    }
+    list()
+  }
+  
+  res_expanded <- res_expanded %>%
+    rowwise() %>%
+    mutate(param_list = list(extract_params(Model))) %>%
+    unnest_wider(param_list) %>%
+    ungroup()
+  
+  # Normalisasi nama kolom parameter (seperti versi lama)
+  names(res_expanded) <- gsub("\\..*$", "", names(res_expanded))
+  
+  # --- TOP 3 MODELS berdasarkan AIC
+  res3 <- res_expanded %>% 
+    arrange(AIC) %>% 
+    slice_head(n = min(3, nrow(.)))
+  
+  cat("Top 3 distributions untuk", program_name, ":\n")
+  print(res3)
+  
+  # --- SIMPAN KE GLOBAL ENVIRONMENT (struktur seperti versi lama)
+  if (nrow(res3) > 0) {
+    param_cols <- setdiff(names(res3), c("Program", "Model", "AIC", "BIC"))
+    
+    sev_params_list <- setNames(
+      lapply(seq_len(nrow(res3)), function(i) {
+        v <- as.numeric(res3[i, param_cols, drop = TRUE])
+        names(v) <- param_cols
+        v
+      }),
+      res3$Model
+    )
+    
+    # Random generators (kombinasi versi lama dan baru)
+    sev_rgens <- list(
+      Lognormal   = function(n, e) rlnorm(n, meanlog = e["meanlog"], sdlog = e["sdlog"]),
+      Gamma       = function(n, e) rgamma(n, shape = e["shape"], rate = e["rate"]),
+      Weibull     = function(n, e) rweibull(n, shape = e["shape"], scale = e["scale"]),
+      Exponential = function(n, e) rexp(n, rate = e["rate"]),
+      Loglogistic = function(n, e) actuar::rllogis(n, shape = e["shape"], scale = e["scale"]),
+      BurrXII     = function(n, e) actuar::rburr(n, shape1 = e["shape1"], shape2 = e["shape2"], scale = e["scale"]),
+      InvGaussian = function(n, e) statmod::rinvgauss(n, mean = e["mean"], shape = e["shape"]),
+      Pareto      = function(n, e) actuar::rpareto(n, shape = e["shape"], scale = e["scale"]),
+      GenGamma    = function(n, e) flexsurv::rgengamma(n, mu = e["mu"], sigma = e["sigma"], Q = e["Q"])
+    )
+    
+    # Assign ke global environment (seperti versi lama)
+    assign(paste0("SEV_TOP3_", program_name), res3, envir = .GlobalEnv)
+    assign(paste0("SEV_PARAMS_", program_name), sev_params_list, envir = .GlobalEnv)
+    assign(paste0("SEV_RGENS_", program_name), sev_rgens, envir = .GlobalEnv)
+    
+    cat("✅ Berhasil menyimpan", nrow(res3), "top models untuk", program_name, "\n")
+  }
+  
+  # --- PLOT AIC SAJA
+  if (length(x) >= 5) {
+    # Buat plot AIC untuk semua model
+    aic_all <- tibble(
+      Model = names(fits_clean),
+      AIC = sapply(fits_clean, function(f) f$aic)
+    ) %>% arrange(AIC)
+    
+    p_aic <- ggplot(aic_all, aes(x = reorder(Model, AIC), y = AIC, fill = Model)) +
+      geom_col() +
+      geom_text(aes(label = sprintf("%.1f", AIC)), hjust = -0.1, size = 3) +
+      coord_flip() +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(
+        x = NULL, 
+        y = "AIC Value"
+      ) +
+      theme_minimal() +
+      theme(
+        legend.position = "none",
+        plot.margin = margin(5.5, 20, 5.5, 5.5)
+      )
+    
+    print(p_aic)  # Tampilkan plot
+  }
+  
+  return(res3)
+}
+# -------------------------------------------------
+# Loop untuk semua file (tetap sama)
+# -------------------------------------------------
+file_folder <- "D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/"
+file_names <- c("data JKK 2015-2023.csv")
+
+Sev_model_JKK <- map_dfr(file_names, function(fname) {
+  prog <- str_remove(fname, "data | 2015-2023.csv")
+  tryCatch({
+    result <- fit_exposure_models_integrated(file.path(file_folder, fname), prog)
+    if (is.null(result)) {
+      tibble(Program = prog, Status = "Failed")
+    } else {
+      result
+    }
+  }, error = function(e) {
+    message("Error: ", e$message)
+    tibble(Program = prog, Status = paste("Error:", e$message))
+  })
+})
+
+print(Sev_model_JKK)
+```
+Fitting Distribusi untuk Kasus menggunakan GLM
+Versi deepseek
+```{r}
+analyze_jkk_complete <- function(data_df,
+                                program_name = "JKK",
+                                train_years = 2015:2023,
+                                predict_year = 2024,
+                                min_rows = 5,
+                                verbose = TRUE) {
+  
+  # Validasi dan persiapan data (sama seperti sebelumnya)
+  if (!is.data.frame(data_df)) stop("data_df harus berupa data.frame")
+  required_cols <- c("Tahun", "Kasus", "Peserta_aktif")
+  if (!all(required_cols %in% names(data_df))) {
+    stop("data_df harus memiliki kolom: Tahun, Kasus, Peserta_aktif")
+  }
+  
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun) %>%
+    mutate(Rate = Kasus / Peserta_aktif)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  if (any(df_train$Kasus <= 0)) {
+  stop("Data training mengandung Kasus <= 0, tidak compatible dengan log-link")
+}
+if (any(df_train$Peserta_aktif <= 0)) {
+  stop("Peserta_aktif <= 0 ditemukan")
+}
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  if (nrow(df_train) < min_rows) {
+    warning("Data tidak cukup untuk memodelkan program ", program_name)
+    return(NULL)
+  }
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  if (verbose) {
+    cat("\n======================================================\n")
+    cat("Menganalisis data JKK (KECELAKAAN KERJA)\n")
+    cat("======================================================\n")
+    cat("Range Rate:", round(min(df_train$Rate, na.rm = TRUE), 4), "-", 
+        round(max(df_train$Rate, na.rm = TRUE), 4), "\n")
+  }
+  
+  # ------------------------------------------------------------------
+  # MODEL FITTING (5 MODEL)
+  # ------------------------------------------------------------------
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), data = df_train)
+  
+  m_pois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = poisson(link = "log"), data = df_train)
+  
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  m_bin <- glm(cbind(Kasus, Peserta_aktif - Kasus) ~ Tahun_c, 
+               family = binomial(link = "logit"), data = df_train)
+  
+  m_quasipois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                     family = quasipoisson(link = "log"), data = df_train)
+  
+  # ------------------------------------------------------------------
+  # VALIDASI MODEL
+  # ------------------------------------------------------------------
+  
+  # Check overdispersion
+  dispersion_pois <- sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+  
+  if (verbose) {
+    cat("\nDiagnostic Model:\n")
+    cat("- Overdispersion Poisson:", round(dispersion_pois, 2), "\n")
+    if (dispersion_pois > 1.5) {
+      cat("→ OVERDISPERSION terdeteksi! Pertimbangkan Negative Binomial/Quasi-Poisson\n")
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # PEMILIHAN MODEL BERDASARKAN AIC
+  # ------------------------------------------------------------------
+  aic_values <- c(
+  AIC(m_lm_2), AIC(m_pois), AIC(m_nb), AIC(m_bin),
+  NA  # quasipoisson no AIC
+)
+
+aic_df <- tibble::tibble(
+  Program = program_name,
+  model = c("m_lm_2", "m_pois", "m_nb", "m_bin", "m_quasipois"),
+  aic = aic_values,
+  valid_aic = !is.na(aic_values)
+) %>% 
+  dplyr::filter(valid_aic) %>%
+  dplyr::select(-valid_aic) %>%
+  dplyr::arrange(aic) %>%
+  # Tambahkan quasipoisson terpisah
+  bind_rows(tibble::tibble(
+    Program = program_name,
+    model = "m_quasipois",
+    aic = NA
+  ))
+  
+  if (verbose) {
+    cat("\nPerbandingan AIC:\n")
+    print(aic_df)
+  }
+  
+  # Pilih model terbaik
+  get_model <- function(name) {
+    switch(name,
+           m_lm_2 = m_lm_2,
+           m_pois = m_pois,
+           m_nb = m_nb,
+           m_bin = m_bin,
+           m_quasipois = m_quasipois)
+  }
+  
+  best_name <- aic_df$model[1]
+  second_best <- aic_df$model[2]
+  m_best <- get_model(best_name)
+  m_second_best <- get_model(second_best)
+  
+  # ------------------------------------------------------------------
+  # PREDIKSI DENGAN CI YANG TEPAT
+  # ------------------------------------------------------------------
+  predict_with_ci_complete <- function(model, newdata) {
+  cls <- class(model)[1]
+  fam <- family(model)
+  N <- newdata$Peserta_aktif
+  
+  if (anyNA(N) || nrow(newdata) == 0) {
+    return(data.frame(fit = NA_real_, lo = NA_real_, hi = NA_real_))
+  }
+  
+  # ------------------------------------------------------------------
+  # 1. MODEL BINOMIAL
+  # ------------------------------------------------------------------
+  if (cls == "glm" && fam$family == "binomial") {
+    pr <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr$fit)
+    se <- as.numeric(pr$se.fit)
+    
+    # Transformasi dari logit ke probability
+    p_hat <- plogis(eta)
+    p_lo <- plogis(eta - 1.96 * se)
+    p_hi <- plogis(eta + 1.96 * se)
+    
+    # Convert ke count scale
+    return(data.frame(
+      fit = p_hat * N,
+      lo = p_lo * N, 
+      hi = p_hi * N
+    ))
+    
+  # ------------------------------------------------------------------
+  # 2. MODEL GAUSSIAN DENGAN LOG-LINK (m_lm_2)
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "gaussian" && fam$link == "log") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Prediksi point estimate di response scale
+    fit_count <- exp(eta)
+    
+    # Delta Method untuk variance pada response scale
+    # Var(exp(eta)) ≈ [exp(eta)]² * Var(eta)
+    var_count <- (fit_count^2) * (se_eta^2)
+    se_count <- sqrt(var_count)
+    
+    # Normal approximation CI pada response scale
+    lo <- fit_count - 1.96 * se_count
+    hi <- fit_count + 1.96 * se_count
+    lo <- pmax(lo, 0)  # Pastikan tidak negatif
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 3. MODEL POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "poisson") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # CI pada log scale, kemudian exponentiate
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 4. MODEL NEGATIVE BINOMIAL
+  # ------------------------------------------------------------------
+  } else if (cls == "negbin") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Sama seperti Poisson - CI pada log scale
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 5. MODEL QUASI-POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "quasipoisson") {
+    # Quasipoisson tidak memiliki likelihood lengkap, 
+    # jadi kita gunakan approximation dengan t-distribution
+    
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Degrees of freedom untuk t-distribution
+    df_residual <- df.residual(model)
+    t_value <- qt(0.975, df_residual)
+    
+    fit_count <- exp(eta)
+    lo <- exp(eta - t_value * se_eta)
+    hi <- exp(eta + t_value * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 6. FALLBACK UNTUK MODEL LAINNYA
+  # ------------------------------------------------------------------
+  } else {
+    warning("Model type ", cls, " dengan family ", fam$family, " tidak dikenali. Menggunakan prediksi sederhana.")
+    pr <- predict(model, newdata = newdata, type = "response")
+    return(data.frame(
+      fit = as.numeric(pr),
+      lo = NA_real_,
+      hi = NA_real_
+    ))
+  }
+  }
+  
+  pred_out <- NULL
+  if (nrow(df_predict) > 0) {
+    pr_best <- predict_with_ci_complete(m_best, df_predict)
+    pr_second <- predict_with_ci_complete(m_second_best, df_predict)
+    
+    pred_out <- df_predict %>%
+      dplyr::transmute(
+        Program = program_name,
+        Tahun, 
+        Peserta_Aktif = Peserta_aktif,
+        Kasus_Asli = Kasus,
+        Rate_Asli = round(Kasus/Peserta_aktif, 6),
+        Prediksi_Best = round(pr_best$fit),
+        Low_Best = round(pr_best$lo),
+        High_Best = round(pr_best$hi),
+        Prediksi_Second = round(pr_second$fit),
+        Low_Second = round(pr_second$lo),
+        High_Second = round(pr_second$hi),
+        Model_Best = best_name,
+        Model_Second = second_best
+      )
+    
+    if (verbose) {
+      cat("\nPrediksi untuk Tahun", predict_year, ":\n")
+      print(pred_out)
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # VISUALISASI & OUTPUT
+  # ------------------------------------------------------------------
+  # Helper function untuk fitted values
+  to_count_pred <- function(model, newdata) {
+    cls <- class(model)[1]
+    N <- newdata$Peserta_aktif
+    
+    if (cls == "glm" && family(model)$family == "binomial"){
+      prob_pred <- predict(model, newdata = newdata, type = "response")
+      as.numeric(prob_pred * N)
+    } else {
+      as.numeric(predict(model, newdata = newdata, type = "response"))
+    }
+  }
+  
+  fitted_hist <- df_train %>%
+    dplyr::mutate(
+      .pred_best = to_count_pred(m_best, df_train),
+      .pred_second_best = to_count_pred(m_second_best, df_train),
+      Program = program_name
+    )
+  
+  fitted_long <- fitted_hist %>%
+    tidyr::pivot_longer(cols = c(.pred_best, .pred_second_best),
+                        names_to = "Model", values_to = "Fitted") %>%
+    dplyr::mutate(Model = dplyr::recode(Model,
+                                        .pred_best = best_name,
+                                        .pred_second_best = second_best))
+  
+  colors <- c("m_lm_2" = "#E41A1C", "m_pois" = "#377EB8", "m_nb" = "#4DAF4A", 
+              "m_bin" = "#FF7F00", "m_quasipois" = "#984EA3")
+  lines <- c("m_lm_2" = "dashed", "m_pois" = "dotted", "m_nb" = "dotdash", 
+             "m_bin" = "longdash", "m_quasipois" = "twodash")
+  
+  plt <- ggplot(fitted_long, aes(x = Tahun)) +
+    geom_point(aes(y = Kasus), color = "black", size = 2, shape = 1) +
+    geom_line(aes(y = Kasus), color = "black", linetype = "solid") +
+    geom_line(aes(y = Fitted, color = Model, linetype = Model), size = 1) +
+    scale_color_manual(values = colors) +
+    scale_linetype_manual(values = lines) +
+    labs(title = paste("Perbandingan Fitted -", program_name),
+         subtitle = paste("Best:", best_name, "| Second:", second_best, 
+                         "| Overdispersion:", round(dispersion_pois, 2)),
+         y = "Jumlah Kasus", x = "Tahun") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+  
+  if (verbose) print(plt)
+  
+  # Return results
+  list(
+    program = program_name,
+    aic_table = aic_df,
+    models = list(
+      m_lm_2 = m_lm_2,
+      m_pois = m_pois, 
+      m_nb = m_nb,
+      m_bin = m_bin,
+      m_quasipois = m_quasipois
+    ),
+    best_model_name = best_name,
+    second_best = second_best,
+    prediction = pred_out,
+    fitted_hist = fitted_hist,
+    prediction = pred_out,
+    plot = plt
+  )
+}
+
+# Contoh penggunaan
+result_jkk <- analyze_jkk_complete(data_JKK, verbose = TRUE)
+```
+
+Simulasi dengan model terbaik dari Kasus dan Severity
+```{r}
+# ======================================================
+# UTILITAS SIMULASI UNTUK SEMUA MODEL FREKUENSI
+# ======================================================
+
+.robust_get_severity <- function(prefix, program) {
+  nm_try <- c(paste0(prefix, program), paste0(prefix, program, " 2015-2023.csv"))
+  for (nm in nm_try) if (exists(nm, envir = .GlobalEnv)) return(get(nm, envir = .GlobalEnv))
+  stop("Objek ", paste(nm_try, collapse=" / "), " tidak ditemukan. Jalankan fit_exposure_models() dulu.")
+}
+
+.simulate_severity_composite <- function(program_name, freq_sim, n_sims = length(freq_sim)) {
+  # Ambil objek severity
+  top3_tbl  <- .robust_get_severity("SEV_TOP3_", program_name)
+  params_ls <- .robust_get_severity("SEV_PARAMS_", program_name)
+  rgens     <- .robust_get_severity("SEV_RGENS_", program_name)
+  
+  cat("Available severity models:", paste(top3_tbl$Model, collapse = ", "), "\n")
+  
+  # Simulasi untuk setiap model severity
+  per_model_results <- list()
+  per_model_summary <- list()
+  
+  for (i in seq_len(nrow(top3_tbl))) {
+    mod <- top3_tbl$Model[i]
+    params <- .get_parameters(mod, params_ls)
+    rfn <- rgens[[mod]]
+    
+    if (is.null(rfn) || is.null(params)) {
+      warning("Skip model ", mod, " - parameters or generator not available")
+      next
+    }
+    
+    cat("Simulating", mod, "with params:", paste(names(params), "=", round(unlist(params), 2), collapse = ", "), "\n")
+    
+    # PERBAIKAN: Gunakan approach yang lebih aman
+    totals <- numeric(n_sims)
+    
+    for (j in 1:n_sims) {
+      n_claims <- freq_sim[j]
+      if (n_claims > 0) {
+        # Generate individual claims menggunakan parameter yang tepat
+        if (mod == "Lognormal") {
+          individual_claims <- rlnorm(n_claims, meanlog = params[["meanlog"]], sdlog = params[["sdlog"]])
+        } else if (mod == "Gamma") {
+          individual_claims <- rgamma(n_claims, shape = params[["shape"]], rate = params[["rate"]])
+        } else if (mod == "Weibull") {
+          individual_claims <- rweibull(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "Loglogistic") {
+          individual_claims <- actuar::rllogis(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "GenGamma") {
+          individual_claims <- flexsurv::rgengamma(n_claims, mu = params[["mu"]], sigma = params[["sigma"]], Q = params[["Q"]])
+        } else if (mod == "BurrXII") {
+          individual_claims <- actuar::rburr(n_claims, shape1 = params[["shape1"]], shape2 = params[["shape2"]], scale = params[["scale"]])
+        } else if (mod == "Pareto") {
+          individual_claims <- actuar::rpareto(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "InvGaussian") {
+          individual_claims <- statmod::rinvgauss(n_claims, mean = params[["mean"]], shape = params[["shape"]])
+        } else {
+          warning("Unknown model:", mod)
+          individual_claims <- 0
+        }
+        totals[j] <- sum(individual_claims)
+      } else {
+        totals[j] <- 0
+      }
+    }
+    
+    # Simpan hasil detail
+    df_res <- tibble::tibble(
+      sim_id = seq_len(n_sims), 
+      freq_simulated = freq_sim, 
+      total_claim = totals
+    )
+    per_model_results[[mod]] <- df_res
+    
+    # Simpan summary
+    per_model_summary[[mod]] <- tibble::tibble(
+      Program = program_name,
+      Severity_Model = mod,
+      Severity_AIC = top3_tbl$AIC[i],
+      Mean_Freq = mean(freq_sim),
+      SD_Freq = sd(freq_sim),
+      Mean_Total_Claim = mean(totals),
+      Variance_Total_Claim = var(totals),
+      SD_Total_Claim = sd(totals),
+      P50_Total_Claim = median(totals),
+      P95_Total_Claim = unname(quantile(totals, 0.95)),
+      P99_Total_Claim = unname(quantile(totals, 0.99))
+    )
+  }
+  
+  if (length(per_model_summary) == 0) {
+    stop("Semua model Top-3 severity gagal divalidasi/disimulasi untuk program ", program_name)
+  }
+  
+  list(
+    detailed_results = per_model_results,
+    summary_stats = dplyr::bind_rows(per_model_summary)
+  )
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL GAUSSIAN LOG-LINK (m_lm_2)
+# ======================================================
+
+simulate_frequency_lm <- function(data_df, program_name,
+                                  train_years = 2015:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000, 
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Gaussian dengan log-link
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), 
+                data = df_train)
+  
+  # Prediksi untuk tahun target
+  pred_link <- predict(m_lm_2, newdata = df_predict, type = "link", se.fit = TRUE)
+  eta_hat <- as.numeric(pred_link$fit)
+  se_eta <- as.numeric(pred_link$se.fit)
+  sigma_residual <- sigma(m_lm_2)
+  
+  # Simulasi frekuensi dengan uncertainty parameter
+  set.seed(seed)
+  
+  # PERBAIKAN KRITIS: Gabungkan parameter uncertainty dan process uncertainty
+  # 1. Draw parameter uncertainty
+  eta_sim <- rnorm(n_sims, mean = eta_hat, sd = se_eta)
+  
+  # 2. Draw process uncertainty dan transform ke response scale
+  mean_sim <- exp(eta_sim)
+  freq_sim <- rpois(n_sims, lambda = mean_sim)
+
+  
+  # Validasi dan batasi outliers
+  freq_sim <- pmin(freq_sim, quantile(freq_sim, 0.999))
+  
+  cat("PERBAIKAN: Simulasi Gaussian dengan process uncertainty\n")
+  cat("Point prediction:", round(exp(eta_hat)), "\n")
+  cat("Simulated mean:", round(mean(freq_sim)), "SD:", round(sd(freq_sim)), "\n")
+  cat("Sigma residual:", round(sigma_residual), "\n")
+  
+  return(list(
+    frequency_model = m_lm_2,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      eta_hat = eta_hat,
+      mu_2024 = exp(eta_hat),
+      sigma_residual = sigma_residual,
+      se_eta = se_eta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL NEGATIVE BINOMIAL (m_nb)
+# ======================================================
+
+simulate_frequency_nb <- function(data_df, program_name,
+                                  train_years = 2015:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000,
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Negative Binomial
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  # Prediksi mean untuk 2024
+  mu_2024 <- as.numeric(predict(m_nb, newdata = df_predict, type = "response"))
+  theta <- m_nb$theta
+  
+  # Simulasi frekuensi dari Negative Binomial
+  set.seed(seed)
+  freq_sim <- rnbinom(n = n_sims, size = theta, mu = mu_2024)
+  
+  return(list(
+    frequency_model = m_nb,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      mu_2024 = mu_2024,
+      theta = theta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# FUNGSI UTAMA: SIMULASI KOMPOSIT LENGKAP
+# ======================================================
+
+simulate_composite_analysis <- function(data_df, program_name,
+                                       frequency_models = c("lm", "nb"),
+                                       n_sims = 1000,
+                                       seed = 123) {
+  
+  results <- list()
+  
+  # Simulasi untuk setiap model frekuensi
+  for (freq_model in frequency_models) {
+    cat("=== SIMULASI MODEL FREKUENSI:", toupper(freq_model), "===\n")
+    
+    if (freq_model == "lm") {
+      freq_result <- simulate_frequency_lm(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Gaussian_LogLink"
+    } else if (freq_model == "nb") {
+      freq_result <- simulate_frequency_nb(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Negative_Binomial"
+    } else {
+      stop("Model frekuensi tidak dikenali: ", freq_model)
+    }
+    
+    # Simulasi severity composite
+    severity_result <- .simulate_severity_composite(
+      program_name, freq_result$frequency_simulated, n_sims
+    )
+    
+    # Gabungkan hasil
+    results[[model_name]] <- list(
+      frequency_model = freq_result$frequency_model,
+      frequency_simulated = freq_result$frequency_simulated,
+      frequency_params = freq_result$frequency_params,
+      severity_results = severity_result$detailed_results,
+      severity_summary = severity_result$summary_stats,
+      composite_summary = severity_result$summary_stats %>%
+        mutate(
+          Frequency_Model = model_name,
+          Expected_Total_Claim = Mean_Total_Claim,
+          Variance_Total_Claim = Variance_Total_Claim
+        )
+    )
+    
+    cat("Selesai simulasi untuk model", model_name, "\n\n")
+  }
+  
+  return(results)
+}
+
+# ======================================================
+# ANALISIS HASIL SIMULASI
+# ======================================================
+
+analyze_simulation_results <- function(simulation_results) {
+  
+  # Ekstrak semua summary
+  all_summaries <- list()
+  
+  for (model_name in names(simulation_results)) {
+    model_result <- simulation_results[[model_name]]
+    
+    for (severity_model in names(model_result$severity_results)) {
+      severity_data <- model_result$severity_results[[severity_model]]
+      
+      total_claims <- severity_data$total_claim
+      
+      summary_row <- tibble::tibble(
+        Frequency_Model = model_name,
+        Severity_Model = severity_model,
+        N_Simulations = length(total_claims),
+        Expected_Frequency = mean(severity_data$freq_simulated),
+        Expected_Total_Claim = mean(total_claims),
+        Variance_Total_Claim = var(total_claims),
+        SD_Total_Claim = sd(total_claims),
+        CV_Total_Claim = sd(total_claims) / mean(total_claims),
+        P05_Total_Claim = quantile(total_claims, 0.05),
+        P50_Total_Claim = median(total_claims),
+        P95_Total_Claim = quantile(total_claims, 0.95),
+        P99_Total_Claim = quantile(total_claims, 0.99),
+        Min_Total_Claim = min(total_claims),
+        Max_Total_Claim = max(total_claims)
+      )
+      
+      all_summaries[[paste(model_name, severity_model)]] <- summary_row
+    }
+  }
+  
+  final_summary <- dplyr::bind_rows(all_summaries)
+  
+  # Tampilkan hasil
+  cat("=== SIMULATION VALIDATION ===\n")
+  cat("Number of simulations per model:", length(simulation_results[[1]]$severity_results[[1]]$total_claim), "\n")
+  cat("Models compared:", paste(names(simulation_results), collapse = ", "), "\n")
+  print(final_summary)
+  
+  # Visualisasi distribusi total klaim
+  plot_data <- purrr::map_dfr(names(simulation_results), function(freq_model) {
+    purrr::map_dfr(names(simulation_results[[freq_model]]$severity_results), function(sev_model) {
+      data <- simulation_results[[freq_model]]$severity_results[[sev_model]]
+      tibble(
+        Frequency_Model = freq_model,
+        Severity_Model = sev_model,
+        Total_Claim = data$total_claim
+      )
+    })
+  })
+  
+  p <- ggplot(plot_data, aes(x = Total_Claim, fill = Frequency_Model)) +
+    geom_density(alpha = 0.6) +
+    facet_wrap(~Severity_Model, scales = "free") +
+    labs(
+      title = "Distribusi Total Klaim berdasarkan Model",
+      x = "Total Klaim (Juta Rupiah)",
+      y = "Density"
+    ) +
+    theme_minimal()
+  
+  print(p)
+  
+  return(list(
+    summary_table = final_summary,
+    plot_data = plot_data
+  ))
+}
+
+# ======================================================
+# CONTOH PENGGUNAAN
+# ======================================================
+
+# Jalankan simulasi komposit untuk kedua model frekuensi
+composite_results <- simulate_composite_analysis(
+  data_df = data_JKK,
+  program_name = "JKK",
+  frequency_models = c("lm", "nb"),  # Model terbaik dan kedua terbaik
+  n_sims = 1000,
+  seed = 123
+)
+
+# Analisis hasil
+analysis_results <- analyze_simulation_results(composite_results)
+
+# Akses hasil detail
+cat("\n=== DETAIL HASIL SIMULASI ===\n")
+
+# Untuk model Gaussian Log-Link
+cat("\nModel Frekuensi Terbaik (Gaussian Log-Link):\n")
+print(composite_results$Gaussian_LogLink$composite_summary)
+
+# Untuk model Negative Binomial  
+cat("\nModel Frekuensi Kedua Terbaik (Negative Binomial):\n")
+print(composite_results$Negative_Binomial$composite_summary)
+
+# Simpan hasil untuk analisis lebih lanjut
+final_comparison <- analysis_results$summary_table %>%
+  arrange(Frequency_Model, Expected_Total_Claim)
+
+print(final_comparison)
+```
+
+
+#JKM 
+versi baru
+```{r}
+# Fungsi helper untuk ekstraksi parameter yang konsisten
+.get_parameters <- function(model_name, param_list) {
+  params <- param_list[[model_name]]
+  
+  if (model_name == "Lognormal") {
+    return(list(meanlog = params["meanlog"], sdlog = params["sdlog"]))
+  } else if (model_name == "Gamma") {
+    return(list(shape = params["shape"], rate = params["rate"]))
+  } else if (model_name == "Weibull") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "Loglogistic") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "GenGamma") {
+    return(list(mu = params["mu"], sigma = params["sigma"], Q = params["Q"]))
+  } else if (model_name == "BurrXII") {
+    return(list(shape1 = params["shape1"], shape2 = params["shape2"], scale = params["scale"]))
+  } else if (model_name == "Pareto") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "InvGaussian") {
+    return(list(mean = params["mean"], shape = params["shape"]))
+  } else if (model_name == "Exponential") {
+    return(list(rate = params["rate"]))
+  } else {
+    warning("Unknown model:", model_name)
+    return(NULL)
+  }
+}
+
+# Fungsi utama yang terintegrasi
+fit_exposure_models_integrated <- function(file_path, program_name, year_min = 2015, year_max = 2023) {
+  message("Processing: ", program_name)
+  
+  # --- Baca dan persiapkan data (konsisten dengan versi lama)
+  df <- read.csv(file_path, check.names = FALSE) %>%
+    dplyr::select(Tahun, Kasus, Klaim_Milliar) %>%
+    arrange(Tahun) %>%
+    mutate(exposure = Klaim_Milliar / Kasus * 1e6) %>%  # Sama seperti versi lama
+    filter(Tahun >= year_min & Tahun <= year_max)
+  
+  x <- df$exposure
+  x <- x[is.finite(x) & !is.na(x) & x > 0]
+  
+  if (length(x) < 5) {
+    warning("Terlalu sedikit data observasi: ", length(x))
+    return(NULL)
+  }
+  
+  cat("Data summary - N:", length(x), "Mean:", round(mean(x), 2), 
+      "SD:", round(sd(x), 2), "CV:", round(sd(x)/mean(x), 4), "\n")
+  
+  # --- STRATEGI FITTING ROBUST (gabungan versi lama dan baru)
+  fits <- list()
+  
+  # 1. LOGNORMAL - dengan fallback MOM
+  fits$Lognormal <- tryCatch({
+    fitdistrplus::fitdist(x, "lnorm", method = "mle")
+  }, error = function(e) {
+    meanlog <- log(mean(x)) - 0.5 * log(1 + (sd(x)/mean(x))^2)
+    sdlog <- sqrt(log(1 + (sd(x)/mean(x))^2))
+    list(
+      estimate = c(meanlog = meanlog, sdlog = sdlog),
+      loglik = sum(dlnorm(x, meanlog, sdlog, log = TRUE)),
+      aic = -2 * sum(dlnorm(x, meanlog, sdlog, log = TRUE)) + 4,
+      distname = "lnorm"
+    )
+  })
+  
+  # 2. GAMMA - dengan fallback MOM
+  fits$Gamma <- tryCatch({
+    fitdistrplus::fitdist(x, "gamma", method = "mle")
+  }, error = function(e) {
+    shape <- mean(x)^2 / var(x)
+    rate <- mean(x) / var(x)
+    list(
+      estimate = c(shape = shape, rate = rate),
+      loglik = sum(dgamma(x, shape = shape, rate = rate, log = TRUE)),
+      aic = -2 * sum(dgamma(x, shape = shape, rate = rate, log = TRUE)) + 4,
+      distname = "gamma"
+    )
+  })
+  
+  # 3. WEIBULL - dengan fallback MOM
+  fits$Weibull <- tryCatch({
+    fitdistrplus::fitdist(x, "weibull", method = "mle")
+  }, error = function(e) {
+    cv <- sd(x)/mean(x)
+    find_shape <- function(shape) {
+      gamma2 <- gamma(1 + 2/shape)
+      gamma1_sq <- gamma(1 + 1/shape)^2
+      return(abs(gamma2/gamma1_sq - 1 - cv^2))
+    }
+    shape_opt <- optimize(find_shape, lower = 0.1, upper = 50)$minimum
+    scale <- mean(x) / gamma(1 + 1/shape_opt)
+    list(
+      estimate = c(shape = shape_opt, scale = scale),
+      loglik = sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)),
+      aic = -2 * sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)) + 4,
+      distname = "weibull"
+    )
+  })
+  
+  # 4. EXPONENTIAL (tetap sederhana seperti versi lama)
+  fits$Exponential <- tryCatch({
+    fitdistrplus::fitdist(x, "exp")
+  }, error = function(e) NULL)
+  
+  # 5. LOGLOGISTIC
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Loglogistic <- tryCatch({
+      fitdistrplus::fitdist(x, "llogis", method = "mle")
+    }, error = function(e) {
+      log_x <- log(x)
+      shape <- pi / (sd(log_x) * sqrt(3))
+      scale <- exp(mean(log_x))
+      list(
+        estimate = c(shape = shape, scale = scale),
+        loglik = sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)),
+        aic = -2 * sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)) + 4,
+        distname = "llogis"
+      )
+    })
+  }
+  
+  # 6. BURR TYPE XII (dengan improvement error handling)
+  if (requireNamespace("actuar", quietly = TRUE) && length(x) >= 6) {
+    fits$BurrXII <- tryCatch({
+      fitdistrplus::fitdist(x, "burr", 
+                           start = list(shape1 = 2, shape2 = 2, scale = median(x)),
+                           method = "mle", lower = c(0.1, 0.1, min(x)*0.5),
+                           control = list(maxit = 1000))
+    }, error = function(e) {
+      message("Burr fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 7. INVERSE GAUSSIAN
+  if (requireNamespace("statmod", quietly = TRUE)) {
+    fits$InvGaussian <- tryCatch({
+      mu0 <- mean(x)
+      lam0 <- if (var(x) > 0) mu0^3/var(x) else mu0^3
+      fitdistrplus::fitdist(x, "invgauss", 
+                           start = list(mean = mu0, shape = lam0),
+                           method = "mle")
+    }, error = function(e) {
+      message("InvGaussian fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 8. PARETO
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Pareto <- tryCatch({
+      start_scale <- max(min(x)*0.9, .Machine$double.eps)
+      fitdistrplus::fitdist(x, "pareto", 
+                           start = list(shape = 1.5, scale = start_scale),
+                           method = "mle")
+    }, error = function(e) {
+      message("Pareto fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 9. GENERALIZED GAMMA (dengan flexsurv - seperti versi lama tapi lebih robust)
+  if (requireNamespace("flexsurv", quietly = TRUE)) {
+    fits$GenGamma <- tryCatch({
+      ff <- flexsurv::flexsurvreg(Surv(x) ~ 1, dist = "gengamma", 
+                                  method = "BFGS",
+                                  control = list(maxit = 1000, reltol = 1e-6))
+      list(
+        estimate = c(mu = coef(ff)["mu"], sigma = exp(coef(ff)["sigma"]), Q = coef(ff)["Q"]),
+        loglik = ff$loglik,
+        aic = AIC(ff),
+        distname = "gengamma"
+      )
+    }, error = function(e) {
+      message("GenGamma fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # Filter NULL results
+  fits_clean <- fits[!vapply(fits, is.null, logical(1))]
+  
+  if (length(fits_clean) == 0) {
+    warning("Tidak ada distribusi yang berhasil di-fit")
+    return(NULL)
+  }
+  
+  cat("Berhasil fitting", length(fits_clean), "distribusi\n")
+  
+  # --- EVALUASI MODEL (konsisten dengan versi lama)
+  aic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    AIC = sapply(fits_clean, function(f) f$aic)
+  )
+  
+  # Hitung BIC seperti versi lama
+  bic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    BIC = sapply(fits_clean, function(f) {
+      k <- length(f$estimate)
+      n <- length(x)
+      -2 * f$loglik + k * log(n)
+    })
+  )
+  
+  # Gabungkan AIC dan BIC
+  res_expanded <- left_join(aic_tbl, bic_tbl, by = c("Program", "Model"))
+  
+  # --- EKSTRAKSI PARAMETER dengan penamaan yang konsisten
+  extract_params <- function(model_name) {
+    f <- fits_clean[[model_name]]
+    if (!is.null(f)) {
+      return(as.list(f$estimate))
+    }
+    list()
+  }
+  
+  res_expanded <- res_expanded %>%
+    rowwise() %>%
+    mutate(param_list = list(extract_params(Model))) %>%
+    unnest_wider(param_list) %>%
+    ungroup()
+  
+  # Normalisasi nama kolom parameter (seperti versi lama)
+  names(res_expanded) <- gsub("\\..*$", "", names(res_expanded))
+  
+  # --- TOP 3 MODELS berdasarkan AIC
+  res3 <- res_expanded %>% 
+    arrange(AIC) %>% 
+    slice_head(n = min(3, nrow(.)))
+  
+  cat("Top 3 distributions untuk", program_name, ":\n")
+  print(res3)
+  
+  # --- SIMPAN KE GLOBAL ENVIRONMENT (struktur seperti versi lama)
+  if (nrow(res3) > 0) {
+    param_cols <- setdiff(names(res3), c("Program", "Model", "AIC", "BIC"))
+    
+    sev_params_list <- setNames(
+      lapply(seq_len(nrow(res3)), function(i) {
+        v <- as.numeric(res3[i, param_cols, drop = TRUE])
+        names(v) <- param_cols
+        v
+      }),
+      res3$Model
+    )
+    
+    # Random generators (kombinasi versi lama dan baru)
+    sev_rgens <- list(
+      Lognormal   = function(n, e) rlnorm(n, meanlog = e["meanlog"], sdlog = e["sdlog"]),
+      Gamma       = function(n, e) rgamma(n, shape = e["shape"], rate = e["rate"]),
+      Weibull     = function(n, e) rweibull(n, shape = e["shape"], scale = e["scale"]),
+      Exponential = function(n, e) rexp(n, rate = e["rate"]),
+      Loglogistic = function(n, e) actuar::rllogis(n, shape = e["shape"], scale = e["scale"]),
+      BurrXII     = function(n, e) actuar::rburr(n, shape1 = e["shape1"], shape2 = e["shape2"], scale = e["scale"]),
+      InvGaussian = function(n, e) statmod::rinvgauss(n, mean = e["mean"], shape = e["shape"]),
+      Pareto      = function(n, e) actuar::rpareto(n, shape = e["shape"], scale = e["scale"]),
+      GenGamma    = function(n, e) flexsurv::rgengamma(n, mu = e["mu"], sigma = e["sigma"], Q = e["Q"])
+    )
+    
+    # Assign ke global environment (seperti versi lama)
+    assign(paste0("SEV_TOP3_", program_name), res3, envir = .GlobalEnv)
+    assign(paste0("SEV_PARAMS_", program_name), sev_params_list, envir = .GlobalEnv)
+    assign(paste0("SEV_RGENS_", program_name), sev_rgens, envir = .GlobalEnv)
+    
+    cat("✅ Berhasil menyimpan", nrow(res3), "top models untuk", program_name, "\n")
+  }
+  
+  # --- VISUALISASI (gabungan yang terbaik dari kedua versi)
+if (length(x) >= 5) {
+    # Buat plot AIC untuk semua model
+    aic_all <- tibble(
+      Model = names(fits_clean),
+      AIC = sapply(fits_clean, function(f) f$aic)
+    ) %>% arrange(AIC)
+    
+    p_aic <- ggplot(aic_all, aes(x = reorder(Model, AIC), y = AIC, fill = Model)) +
+      geom_col() +
+      geom_text(aes(label = sprintf("%.1f", AIC)), hjust = -0.1, size = 3) +
+      coord_flip() +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(
+        x = NULL, 
+        y = "AIC Value"
+      ) +
+      theme_minimal() +
+      theme(
+        legend.position = "none",
+        plot.margin = margin(5.5, 20, 5.5, 5.5)
+      )
+    
+    print(p_aic)  # Tampilkan plot
+  }
+  
+  return(res3)
+}
+# -------------------------------------------------
+# Loop untuk semua file (tetap sama)
+# -------------------------------------------------
+file_folder <- "D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/"
+file_names <- c("data JKM 2015-2023.csv")
+
+Sev_model_JKM <- map_dfr(file_names, function(fname) {
+  prog <- str_remove(fname, "data | 2015-2023.csv")
+  tryCatch({
+    result <- fit_exposure_models_integrated(file.path(file_folder, fname), prog)
+    if (is.null(result)) {
+      tibble(Program = prog, Status = "Failed")
+    } else {
+      result
+    }
+  }, error = function(e) {
+    message("Error: ", e$message)
+    tibble(Program = prog, Status = paste("Error:", e$message))
+  })
+})
+
+print(Sev_model_JKM)
+```
+Fitting Distribusi untuk Kasus menggunakan GLM
+Versi deepseek
+```{r}
+analyze_jkm_complete <- function(data_df,
+                                program_name = "JKM",
+                                train_years = 2015:2023,
+                                predict_year = 2024,
+                                min_rows = 5,
+                                verbose = TRUE) {
+  
+  # Validasi dan persiapan data (sama seperti sebelumnya)
+  if (!is.data.frame(data_df)) stop("data_df harus berupa data.frame")
+  required_cols <- c("Tahun", "Kasus", "Peserta_aktif")
+  if (!all(required_cols %in% names(data_df))) {
+    stop("data_df harus memiliki kolom: Tahun, Kasus, Peserta_aktif")
+  }
+  
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun) %>%
+    mutate(Rate = Kasus / Peserta_aktif)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  if (any(df_train$Kasus <= 0)) {
+  stop("Data training mengandung Kasus <= 0, tidak compatible dengan log-link")
+}
+if (any(df_train$Peserta_aktif <= 0)) {
+  stop("Peserta_aktif <= 0 ditemukan")
+}
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  if (nrow(df_train) < min_rows) {
+    warning("Data tidak cukup untuk memodelkan program ", program_name)
+    return(NULL)
+  }
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  if (verbose) {
+    cat("\n======================================================\n")
+    cat("Menganalisis data JKK (KECELAKAAN KERJA)\n")
+    cat("======================================================\n")
+    cat("Range Rate:", round(min(df_train$Rate, na.rm = TRUE), 4), "-", 
+        round(max(df_train$Rate, na.rm = TRUE), 4), "\n")
+  }
+  
+  # ------------------------------------------------------------------
+  # MODEL FITTING (5 MODEL)
+  # ------------------------------------------------------------------
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), data = df_train)
+  
+  m_pois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = poisson(link = "log"), data = df_train)
+  
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  m_bin <- glm(cbind(Kasus, Peserta_aktif - Kasus) ~ Tahun_c, 
+               family = binomial(link = "logit"), data = df_train)
+  
+  m_quasipois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                     family = quasipoisson(link = "log"), data = df_train)
+  
+  # ------------------------------------------------------------------
+  # VALIDASI MODEL
+  # ------------------------------------------------------------------
+  
+  # Check overdispersion
+  dispersion_pois <- sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+  
+  if (verbose) {
+    cat("\nDiagnostic Model:\n")
+    cat("- Overdispersion Poisson:", round(dispersion_pois, 2), "\n")
+    if (dispersion_pois > 1.5) {
+      cat("→ OVERDISPERSION terdeteksi! Pertimbangkan Negative Binomial/Quasi-Poisson\n")
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # PEMILIHAN MODEL BERDASARKAN AIC
+  # ------------------------------------------------------------------
+  aic_values <- c(
+  AIC(m_lm_2), AIC(m_pois), AIC(m_nb), AIC(m_bin),
+  NA  # quasipoisson no AIC
+)
+
+aic_df <- tibble::tibble(
+  Program = program_name,
+  model = c("m_lm_2", "m_pois", "m_nb", "m_bin", "m_quasipois"),
+  aic = aic_values,
+  valid_aic = !is.na(aic_values)
+) %>% 
+  dplyr::filter(valid_aic) %>%
+  dplyr::select(-valid_aic) %>%
+  dplyr::arrange(aic) %>%
+  # Tambahkan quasipoisson terpisah
+  bind_rows(tibble::tibble(
+    Program = program_name,
+    model = "m_quasipois",
+    aic = NA
+  ))
+  
+  if (verbose) {
+    cat("\nPerbandingan AIC:\n")
+    print(aic_df)
+  }
+  
+  # Pilih model terbaik
+  get_model <- function(name) {
+    switch(name,
+           m_lm_2 = m_lm_2,
+           m_pois = m_pois,
+           m_nb = m_nb,
+           m_bin = m_bin,
+           m_quasipois = m_quasipois)
+  }
+  
+  best_name <- aic_df$model[1]
+  second_best <- aic_df$model[2]
+  m_best <- get_model(best_name)
+  m_second_best <- get_model(second_best)
+  
+  # ------------------------------------------------------------------
+  # PREDIKSI DENGAN CI YANG TEPAT
+  # ------------------------------------------------------------------
+  predict_with_ci_complete <- function(model, newdata) {
+  cls <- class(model)[1]
+  fam <- family(model)
+  N <- newdata$Peserta_aktif
+  
+  if (anyNA(N) || nrow(newdata) == 0) {
+    return(data.frame(fit = NA_real_, lo = NA_real_, hi = NA_real_))
+  }
+  
+  # ------------------------------------------------------------------
+  # 1. MODEL BINOMIAL
+  # ------------------------------------------------------------------
+  if (cls == "glm" && fam$family == "binomial") {
+    pr <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr$fit)
+    se <- as.numeric(pr$se.fit)
+    
+    # Transformasi dari logit ke probability
+    p_hat <- plogis(eta)
+    p_lo <- plogis(eta - 1.96 * se)
+    p_hi <- plogis(eta + 1.96 * se)
+    
+    # Convert ke count scale
+    return(data.frame(
+      fit = p_hat * N,
+      lo = p_lo * N, 
+      hi = p_hi * N
+    ))
+    
+  # ------------------------------------------------------------------
+  # 2. MODEL GAUSSIAN DENGAN LOG-LINK (m_lm_2)
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "gaussian" && fam$link == "log") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Prediksi point estimate di response scale
+    fit_count <- exp(eta)
+    
+    # Delta Method untuk variance pada response scale
+    # Var(exp(eta)) ≈ [exp(eta)]² * Var(eta)
+    var_count <- (fit_count^2) * (se_eta^2)
+    se_count <- sqrt(var_count)
+    
+    # Normal approximation CI pada response scale
+    lo <- fit_count - 1.96 * se_count
+    hi <- fit_count + 1.96 * se_count
+    lo <- pmax(lo, 0)  # Pastikan tidak negatif
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 3. MODEL POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "poisson") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # CI pada log scale, kemudian exponentiate
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 4. MODEL NEGATIVE BINOMIAL
+  # ------------------------------------------------------------------
+  } else if (cls == "negbin") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Sama seperti Poisson - CI pada log scale
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 5. MODEL QUASI-POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "quasipoisson") {
+    # Quasipoisson tidak memiliki likelihood lengkap, 
+    # jadi kita gunakan approximation dengan t-distribution
+    
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Degrees of freedom untuk t-distribution
+    df_residual <- df.residual(model)
+    t_value <- qt(0.975, df_residual)
+    
+    fit_count <- exp(eta)
+    lo <- exp(eta - t_value * se_eta)
+    hi <- exp(eta + t_value * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 6. FALLBACK UNTUK MODEL LAINNYA
+  # ------------------------------------------------------------------
+  } else {
+    warning("Model type ", cls, " dengan family ", fam$family, " tidak dikenali. Menggunakan prediksi sederhana.")
+    pr <- predict(model, newdata = newdata, type = "response")
+    return(data.frame(
+      fit = as.numeric(pr),
+      lo = NA_real_,
+      hi = NA_real_
+    ))
+  }
+  }
+  
+  pred_out <- NULL
+  if (nrow(df_predict) > 0) {
+    pr_best <- predict_with_ci_complete(m_best, df_predict)
+    pr_second <- predict_with_ci_complete(m_second_best, df_predict)
+    
+    pred_out <- df_predict %>%
+      dplyr::transmute(
+        Program = program_name,
+        Tahun, 
+        Peserta_Aktif = Peserta_aktif,
+        Kasus_Asli = Kasus,
+        Rate_Asli = round(Kasus/Peserta_aktif, 6),
+        Prediksi_Best = round(pr_best$fit),
+        Low_Best = round(pr_best$lo),
+        High_Best = round(pr_best$hi),
+        Prediksi_Second = round(pr_second$fit),
+        Low_Second = round(pr_second$lo),
+        High_Second = round(pr_second$hi),
+        Model_Best = best_name,
+        Model_Second = second_best
+      )
+    
+    if (verbose) {
+      cat("\nPrediksi untuk Tahun", predict_year, ":\n")
+      print(pred_out)
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # VISUALISASI & OUTPUT
+  # ------------------------------------------------------------------
+  # Helper function untuk fitted values
+  to_count_pred <- function(model, newdata) {
+    cls <- class(model)[1]
+    N <- newdata$Peserta_aktif
+    
+    if (cls == "glm" && family(model)$family == "binomial"){
+      prob_pred <- predict(model, newdata = newdata, type = "response")
+      as.numeric(prob_pred * N)
+    } else {
+      as.numeric(predict(model, newdata = newdata, type = "response"))
+    }
+  }
+  
+  fitted_hist <- df_train %>%
+    dplyr::mutate(
+      .pred_best = to_count_pred(m_best, df_train),
+      .pred_second_best = to_count_pred(m_second_best, df_train),
+      Program = program_name
+    )
+  
+  fitted_long <- fitted_hist %>%
+    tidyr::pivot_longer(cols = c(.pred_best, .pred_second_best),
+                        names_to = "Model", values_to = "Fitted") %>%
+    dplyr::mutate(Model = dplyr::recode(Model,
+                                        .pred_best = best_name,
+                                        .pred_second_best = second_best))
+  
+  colors <- c("m_lm_2" = "#E41A1C", "m_pois" = "#377EB8", "m_nb" = "#4DAF4A", 
+              "m_bin" = "#FF7F00", "m_quasipois" = "#984EA3")
+  lines <- c("m_lm_2" = "dashed", "m_pois" = "dotted", "m_nb" = "dotdash", 
+             "m_bin" = "longdash", "m_quasipois" = "twodash")
+  
+  plt <- ggplot(fitted_long, aes(x = Tahun)) +
+    geom_point(aes(y = Kasus), color = "black", size = 2, shape = 1) +
+    geom_line(aes(y = Kasus), color = "black", linetype = "solid") +
+    geom_line(aes(y = Fitted, color = Model, linetype = Model), size = 1) +
+    scale_color_manual(values = colors) +
+    scale_linetype_manual(values = lines) +
+    labs(title = paste("Perbandingan Fitted -", program_name),
+         subtitle = paste("Best:", best_name, "| Second:", second_best, 
+                         "| Overdispersion:", round(dispersion_pois, 2)),
+         y = "Jumlah Kasus", x = "Tahun") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+  
+  if (verbose) print(plt)
+  
+  # Return results
+  list(
+    program = program_name,
+    aic_table = aic_df,
+    models = list(
+      m_lm_2 = m_lm_2,
+      m_pois = m_pois, 
+      m_nb = m_nb,
+      m_bin = m_bin,
+      m_quasipois = m_quasipois
+    ),
+    best_model_name = best_name,
+    second_best = second_best,
+    prediction = pred_out,
+    fitted_hist = fitted_hist,
+    prediction = pred_out,
+    plot = plt
+  )
+}
+
+# Contoh penggunaan
+result_jkm <- analyze_jkm_complete(data_JKM, verbose = TRUE)
+```
+
+Simulasi dengan model terbaik dari Kasus dan Severity
+```{r}
+# ======================================================
+# UTILITAS SIMULASI UNTUK SEMUA MODEL FREKUENSI
+# ======================================================
+
+.robust_get_severity <- function(prefix, program) {
+  nm_try <- c(paste0(prefix, program), paste0(prefix, program, " 2015-2023.csv"))
+  for (nm in nm_try) if (exists(nm, envir = .GlobalEnv)) return(get(nm, envir = .GlobalEnv))
+  stop("Objek ", paste(nm_try, collapse=" / "), " tidak ditemukan. Jalankan fit_exposure_models() dulu.")
+}
+
+.simulate_severity_composite <- function(program_name, freq_sim, n_sims = length(freq_sim)) {
+  # Ambil objek severity
+  top3_tbl  <- .robust_get_severity("SEV_TOP3_", program_name)
+  params_ls <- .robust_get_severity("SEV_PARAMS_", program_name)
+  rgens     <- .robust_get_severity("SEV_RGENS_", program_name)
+  
+  cat("Available severity models:", paste(top3_tbl$Model, collapse = ", "), "\n")
+  
+  # Simulasi untuk setiap model severity
+  per_model_results <- list()
+  per_model_summary <- list()
+  
+  for (i in seq_len(nrow(top3_tbl))) {
+    mod <- top3_tbl$Model[i]
+    params <- .get_parameters(mod, params_ls)
+    rfn <- rgens[[mod]]
+    
+    if (is.null(rfn) || is.null(params)) {
+      warning("Skip model ", mod, " - parameters or generator not available")
+      next
+    }
+    
+    cat("Simulating", mod, "with params:", paste(names(params), "=", round(unlist(params), 2), collapse = ", "), "\n")
+    
+    # PERBAIKAN: Gunakan approach yang lebih aman
+    totals <- numeric(n_sims)
+    
+    for (j in 1:n_sims) {
+      n_claims <- freq_sim[j]
+      if (n_claims > 0) {
+        # Generate individual claims menggunakan parameter yang tepat
+        if (mod == "Lognormal") {
+          individual_claims <- rlnorm(n_claims, meanlog = params[["meanlog"]], sdlog = params[["sdlog"]])
+        } else if (mod == "Gamma") {
+          individual_claims <- rgamma(n_claims, shape = params[["shape"]], rate = params[["rate"]])
+        } else if (mod == "Weibull") {
+          individual_claims <- rweibull(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "Loglogistic") {
+          individual_claims <- actuar::rllogis(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "GenGamma") {
+          individual_claims <- flexsurv::rgengamma(n_claims, mu = params[["mu"]], sigma = params[["sigma"]], Q = params[["Q"]])
+        } else if (mod == "BurrXII") {
+          individual_claims <- actuar::rburr(n_claims, shape1 = params[["shape1"]], shape2 = params[["shape2"]], scale = params[["scale"]])
+        } else if (mod == "Pareto") {
+          individual_claims <- actuar::rpareto(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "InvGaussian") {
+          individual_claims <- statmod::rinvgauss(n_claims, mean = params[["mean"]], shape = params[["shape"]])
+        } else {
+          warning("Unknown model:", mod)
+          individual_claims <- 0
+        }
+        totals[j] <- sum(individual_claims)
+      } else {
+        totals[j] <- 0
+      }
+    }
+    
+    # Simpan hasil detail
+    df_res <- tibble::tibble(
+      sim_id = seq_len(n_sims), 
+      freq_simulated = freq_sim, 
+      total_claim = totals
+    )
+    per_model_results[[mod]] <- df_res
+    
+    # Simpan summary
+    per_model_summary[[mod]] <- tibble::tibble(
+      Program = program_name,
+      Severity_Model = mod,
+      Severity_AIC = top3_tbl$AIC[i],
+      Mean_Freq = mean(freq_sim),
+      SD_Freq = sd(freq_sim),
+      Mean_Total_Claim = mean(totals),
+      Variance_Total_Claim = var(totals),
+      SD_Total_Claim = sd(totals),
+      P50_Total_Claim = median(totals),
+      P95_Total_Claim = unname(quantile(totals, 0.95)),
+      P99_Total_Claim = unname(quantile(totals, 0.99))
+    )
+  }
+  
+  if (length(per_model_summary) == 0) {
+    stop("Semua model Top-3 severity gagal divalidasi/disimulasi untuk program ", program_name)
+  }
+  
+  list(
+    detailed_results = per_model_results,
+    summary_stats = dplyr::bind_rows(per_model_summary)
+  )
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL GAUSSIAN LOG-LINK (m_lm_2)
+# ======================================================
+
+simulate_frequency_lm <- function(data_df, program_name,
+                                  train_years = 2015:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000, 
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Gaussian dengan log-link
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), 
+                data = df_train)
+  
+  # Prediksi untuk tahun target
+  pred_link <- predict(m_lm_2, newdata = df_predict, type = "link", se.fit = TRUE)
+  eta_hat <- as.numeric(pred_link$fit)
+  se_eta <- as.numeric(pred_link$se.fit)
+  sigma_residual <- sigma(m_lm_2)
+  
+  # Simulasi frekuensi dengan uncertainty parameter
+  set.seed(seed)
+  
+  # PERBAIKAN KRITIS: Gabungkan parameter uncertainty dan process uncertainty
+  # 1. Draw parameter uncertainty
+  eta_sim <- rnorm(n_sims, mean = eta_hat, sd = se_eta)
+  
+  # 2. Draw process uncertainty dan transform ke response scale
+  mean_sim <- exp(eta_sim)
+  freq_sim <- rpois(n_sims, lambda = mean_sim)
+  
+  # Validasi dan batasi outliers
+  freq_sim <- pmin(freq_sim, quantile(freq_sim, 0.999))
+  
+  cat("PERBAIKAN: Simulasi Gaussian dengan process uncertainty\n")
+  cat("Point prediction:", round(exp(eta_hat)), "\n")
+  cat("Simulated mean:", round(mean(freq_sim)), "SD:", round(sd(freq_sim)), "\n")
+  cat("Sigma residual:", round(sigma_residual), "\n")
+  
+  return(list(
+    frequency_model = m_lm_2,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      eta_hat = eta_hat,
+      mu_2024 = exp(eta_hat),
+      sigma_residual = sigma_residual,
+      se_eta = se_eta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL NEGATIVE BINOMIAL (m_nb)
+# ======================================================
+
+simulate_frequency_nb <- function(data_df, program_name,
+                                  train_years = 2015:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000,
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Negative Binomial
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  # Prediksi mean untuk 2024
+  mu_2024 <- as.numeric(predict(m_nb, newdata = df_predict, type = "response"))
+  theta <- m_nb$theta
+  
+  # Simulasi frekuensi dari Negative Binomial
+  set.seed(seed)
+  freq_sim <- rnbinom(n = n_sims, size = theta, mu = mu_2024)
+  
+  return(list(
+    frequency_model = m_nb,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      mu_2024 = mu_2024,
+      theta = theta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# FUNGSI UTAMA: SIMULASI KOMPOSIT LENGKAP
+# ======================================================
+
+simulate_composite_analysis <- function(data_df, program_name,
+                                       frequency_models = c("lm", "nb"),
+                                       n_sims = 1000,
+                                       seed = 123) {
+  
+  results <- list()
+  
+  # Simulasi untuk setiap model frekuensi
+  for (freq_model in frequency_models) {
+    cat("=== SIMULASI MODEL FREKUENSI:", toupper(freq_model), "===\n")
+    
+    if (freq_model == "lm") {
+      freq_result <- simulate_frequency_lm(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Gaussian_LogLink"
+    } else if (freq_model == "nb") {
+      freq_result <- simulate_frequency_nb(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Negative_Binomial"
+    } else {
+      stop("Model frekuensi tidak dikenali: ", freq_model)
+    }
+    
+    # Simulasi severity composite
+    severity_result <- .simulate_severity_composite(
+      program_name, freq_result$frequency_simulated, n_sims
+    )
+    
+    # Gabungkan hasil
+    results[[model_name]] <- list(
+      frequency_model = freq_result$frequency_model,
+      frequency_simulated = freq_result$frequency_simulated,
+      frequency_params = freq_result$frequency_params,
+      severity_results = severity_result$detailed_results,
+      severity_summary = severity_result$summary_stats,
+      composite_summary = severity_result$summary_stats %>%
+        mutate(
+          Frequency_Model = model_name,
+          Expected_Total_Claim = Mean_Total_Claim,
+          Variance_Total_Claim = Variance_Total_Claim
+        )
+    )
+    
+    cat("Selesai simulasi untuk model", model_name, "\n\n")
+  }
+  
+  return(results)
+}
+
+# ======================================================
+# ANALISIS HASIL SIMULASI
+# ======================================================
+
+analyze_simulation_results <- function(simulation_results) {
+  
+  # Ekstrak semua summary
+  all_summaries <- list()
+  
+  for (model_name in names(simulation_results)) {
+    model_result <- simulation_results[[model_name]]
+    
+    for (severity_model in names(model_result$severity_results)) {
+      severity_data <- model_result$severity_results[[severity_model]]
+      
+      total_claims <- severity_data$total_claim
+      
+      summary_row <- tibble::tibble(
+        Frequency_Model = model_name,
+        Severity_Model = severity_model,
+        N_Simulations = length(total_claims),
+        Expected_Frequency = mean(severity_data$freq_simulated),
+        Expected_Total_Claim = mean(total_claims),
+        Variance_Total_Claim = var(total_claims),
+        SD_Total_Claim = sd(total_claims),
+        CV_Total_Claim = sd(total_claims) / mean(total_claims),
+        P05_Total_Claim = quantile(total_claims, 0.05),
+        P50_Total_Claim = median(total_claims),
+        P95_Total_Claim = quantile(total_claims, 0.95),
+        P99_Total_Claim = quantile(total_claims, 0.99),
+        Min_Total_Claim = min(total_claims),
+        Max_Total_Claim = max(total_claims)
+      )
+      
+      all_summaries[[paste(model_name, severity_model)]] <- summary_row
+    }
+  }
+  
+  final_summary <- dplyr::bind_rows(all_summaries)
+  
+  # Tampilkan hasil
+  cat("=== SIMULATION VALIDATION ===\n")
+  cat("Number of simulations per model:", length(simulation_results[[1]]$severity_results[[1]]$total_claim), "\n")
+  cat("Models compared:", paste(names(simulation_results), collapse = ", "), "\n")
+  print(final_summary)
+  
+  # Visualisasi distribusi total klaim
+  plot_data <- purrr::map_dfr(names(simulation_results), function(freq_model) {
+    purrr::map_dfr(names(simulation_results[[freq_model]]$severity_results), function(sev_model) {
+      data <- simulation_results[[freq_model]]$severity_results[[sev_model]]
+      tibble(
+        Frequency_Model = freq_model,
+        Severity_Model = sev_model,
+        Total_Claim = data$total_claim
+      )
+    })
+  })
+  
+  p <- ggplot(plot_data, aes(x = Total_Claim, fill = Frequency_Model)) +
+    geom_density(alpha = 0.6) +
+    facet_wrap(~Severity_Model, scales = "free") +
+    labs(
+      title = "Distribusi Total Klaim berdasarkan Model",
+      x = "Total Klaim (Juta Rupiah)",
+      y = "Density"
+    ) +
+    theme_minimal()
+  
+  print(p)
+  
+  return(list(
+    summary_table = final_summary,
+    plot_data = plot_data
+  ))
+}
+
+# ======================================================
+# CONTOH PENGGUNAAN
+# ======================================================
+
+# Jalankan simulasi komposit untuk kedua model frekuensi
+composite_results <- simulate_composite_analysis(
+  data_df = data_JKM,
+  program_name = "JKM",
+  frequency_models = c("lm", "nb"),  # Model terbaik dan kedua terbaik
+  n_sims = 1000,
+  seed = 123
+)
+
+# Analisis hasil
+analysis_results <- analyze_simulation_results(composite_results)
+
+# Akses hasil detail
+cat("\n=== DETAIL HASIL SIMULASI ===\n")
+
+# Untuk model Gaussian Log-Link
+cat("\nModel Frekuensi Terbaik (Gaussian Log-Link):\n")
+print(composite_results$Gaussian_LogLink$composite_summary)
+
+# Untuk model Negative Binomial  
+cat("\nModel Frekuensi Kedua Terbaik (Negative Binomial):\n")
+print(composite_results$Negative_Binomial$composite_summary)
+
+# Simpan hasil untuk analisis lebih lanjut
+final_comparison <- analysis_results$summary_table %>%
+  arrange(Frequency_Model, Expected_Total_Claim)
+
+print(final_comparison)
+```
+
+
+#JP 
+versi baru
+```{r}
+# Fungsi helper untuk ekstraksi parameter yang konsisten
+.get_parameters <- function(model_name, param_list) {
+  params <- param_list[[model_name]]
+  
+  if (model_name == "Lognormal") {
+    return(list(meanlog = params["meanlog"], sdlog = params["sdlog"]))
+  } else if (model_name == "Gamma") {
+    return(list(shape = params["shape"], rate = params["rate"]))
+  } else if (model_name == "Weibull") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "Loglogistic") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "GenGamma") {
+    return(list(mu = params["mu"], sigma = params["sigma"], Q = params["Q"]))
+  } else if (model_name == "BurrXII") {
+    return(list(shape1 = params["shape1"], shape2 = params["shape2"], scale = params["scale"]))
+  } else if (model_name == "Pareto") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "InvGaussian") {
+    return(list(mean = params["mean"], shape = params["shape"]))
+  } else if (model_name == "Exponential") {
+    return(list(rate = params["rate"]))
+  } else {
+    warning("Unknown model:", model_name)
+    return(NULL)
+  }
+}
+
+# Fungsi utama yang terintegrasi
+fit_exposure_models_integrated <- function(file_path, program_name, year_min = 2016, year_max = 2023) {
+  message("Processing: ", program_name)
+  
+  # --- Baca dan persiapkan data (konsisten dengan versi lama)
+  df <- read.csv(file_path, check.names = FALSE) %>%
+    dplyr::select(Tahun, Kasus, Klaim_Milliar) %>%
+    arrange(Tahun) %>%
+    mutate(exposure = Klaim_Milliar / Kasus * 1e6) %>%  # Sama seperti versi lama
+    filter(Tahun >= year_min & Tahun <= year_max)
+  
+  x <- df$exposure
+  x <- x[is.finite(x) & !is.na(x) & x > 0]
+  
+  if (length(x) < 5) {
+    warning("Terlalu sedikit data observasi: ", length(x))
+    return(NULL)
+  }
+  
+  cat("Data summary - N:", length(x), "Mean:", round(mean(x), 2), 
+      "SD:", round(sd(x), 2), "CV:", round(sd(x)/mean(x), 4), "\n")
+  
+  # --- STRATEGI FITTING ROBUST (gabungan versi lama dan baru)
+  fits <- list()
+  
+  # 1. LOGNORMAL - dengan fallback MOM
+  fits$Lognormal <- tryCatch({
+    fitdistrplus::fitdist(x, "lnorm", method = "mle")
+  }, error = function(e) {
+    meanlog <- log(mean(x)) - 0.5 * log(1 + (sd(x)/mean(x))^2)
+    sdlog <- sqrt(log(1 + (sd(x)/mean(x))^2))
+    list(
+      estimate = c(meanlog = meanlog, sdlog = sdlog),
+      loglik = sum(dlnorm(x, meanlog, sdlog, log = TRUE)),
+      aic = -2 * sum(dlnorm(x, meanlog, sdlog, log = TRUE)) + 4,
+      distname = "lnorm"
+    )
+  })
+  
+  # 2. GAMMA - dengan fallback MOM
+  fits$Gamma <- tryCatch({
+    fitdistrplus::fitdist(x, "gamma", method = "mle")
+  }, error = function(e) {
+    shape <- mean(x)^2 / var(x)
+    rate <- mean(x) / var(x)
+    list(
+      estimate = c(shape = shape, rate = rate),
+      loglik = sum(dgamma(x, shape = shape, rate = rate, log = TRUE)),
+      aic = -2 * sum(dgamma(x, shape = shape, rate = rate, log = TRUE)) + 4,
+      distname = "gamma"
+    )
+  })
+  
+  # 3. WEIBULL - dengan fallback MOM
+  fits$Weibull <- tryCatch({
+    fitdistrplus::fitdist(x, "weibull", method = "mle")
+  }, error = function(e) {
+    cv <- sd(x)/mean(x)
+    find_shape <- function(shape) {
+      gamma2 <- gamma(1 + 2/shape)
+      gamma1_sq <- gamma(1 + 1/shape)^2
+      return(abs(gamma2/gamma1_sq - 1 - cv^2))
+    }
+    shape_opt <- optimize(find_shape, lower = 0.1, upper = 50)$minimum
+    scale <- mean(x) / gamma(1 + 1/shape_opt)
+    list(
+      estimate = c(shape = shape_opt, scale = scale),
+      loglik = sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)),
+      aic = -2 * sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)) + 4,
+      distname = "weibull"
+    )
+  })
+  
+  # 4. EXPONENTIAL (tetap sederhana seperti versi lama)
+  fits$Exponential <- tryCatch({
+    fitdistrplus::fitdist(x, "exp")
+  }, error = function(e) NULL)
+  
+  # 5. LOGLOGISTIC
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Loglogistic <- tryCatch({
+      fitdistrplus::fitdist(x, "llogis", method = "mle")
+    }, error = function(e) {
+      log_x <- log(x)
+      shape <- pi / (sd(log_x) * sqrt(3))
+      scale <- exp(mean(log_x))
+      list(
+        estimate = c(shape = shape, scale = scale),
+        loglik = sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)),
+        aic = -2 * sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)) + 4,
+        distname = "llogis"
+      )
+    })
+  }
+  
+  # 6. BURR TYPE XII (dengan improvement error handling)
+  if (requireNamespace("actuar", quietly = TRUE) && length(x) >= 6) {
+    fits$BurrXII <- tryCatch({
+      fitdistrplus::fitdist(x, "burr", 
+                           start = list(shape1 = 2, shape2 = 2, scale = median(x)),
+                           method = "mle", lower = c(0.1, 0.1, min(x)*0.5),
+                           control = list(maxit = 1000))
+    }, error = function(e) {
+      message("Burr fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 7. INVERSE GAUSSIAN
+  if (requireNamespace("statmod", quietly = TRUE)) {
+    fits$InvGaussian <- tryCatch({
+      mu0 <- mean(x)
+      lam0 <- if (var(x) > 0) mu0^3/var(x) else mu0^3
+      fitdistrplus::fitdist(x, "invgauss", 
+                           start = list(mean = mu0, shape = lam0),
+                           method = "mle")
+    }, error = function(e) {
+      message("InvGaussian fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 8. PARETO
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Pareto <- tryCatch({
+      start_scale <- max(min(x)*0.9, .Machine$double.eps)
+      fitdistrplus::fitdist(x, "pareto", 
+                           start = list(shape = 1.5, scale = start_scale),
+                           method = "mle")
+    }, error = function(e) {
+      message("Pareto fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 9. GENERALIZED GAMMA (dengan flexsurv - seperti versi lama tapi lebih robust)
+  if (requireNamespace("flexsurv", quietly = TRUE)) {
+    fits$GenGamma <- tryCatch({
+      ff <- flexsurv::flexsurvreg(Surv(x) ~ 1, dist = "gengamma", 
+                                  method = "BFGS",
+                                  control = list(maxit = 1000, reltol = 1e-6))
+      list(
+        estimate = c(mu = coef(ff)["mu"], sigma = exp(coef(ff)["sigma"]), Q = coef(ff)["Q"]),
+        loglik = ff$loglik,
+        aic = AIC(ff),
+        distname = "gengamma"
+      )
+    }, error = function(e) {
+      message("GenGamma fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # Filter NULL results
+  fits_clean <- fits[!vapply(fits, is.null, logical(1))]
+  
+  if (length(fits_clean) == 0) {
+    warning("Tidak ada distribusi yang berhasil di-fit")
+    return(NULL)
+  }
+  
+  cat("Berhasil fitting", length(fits_clean), "distribusi\n")
+  
+  # --- EVALUASI MODEL (konsisten dengan versi lama)
+  aic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    AIC = sapply(fits_clean, function(f) f$aic)
+  )
+  
+  # Hitung BIC seperti versi lama
+  bic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    BIC = sapply(fits_clean, function(f) {
+      k <- length(f$estimate)
+      n <- length(x)
+      -2 * f$loglik + k * log(n)
+    })
+  )
+  
+  # Gabungkan AIC dan BIC
+  res_expanded <- left_join(aic_tbl, bic_tbl, by = c("Program", "Model"))
+  
+  # --- EKSTRAKSI PARAMETER dengan penamaan yang konsisten
+  extract_params <- function(model_name) {
+    f <- fits_clean[[model_name]]
+    if (!is.null(f)) {
+      return(as.list(f$estimate))
+    }
+    list()
+  }
+  
+  res_expanded <- res_expanded %>%
+    rowwise() %>%
+    mutate(param_list = list(extract_params(Model))) %>%
+    unnest_wider(param_list) %>%
+    ungroup()
+  
+  # Normalisasi nama kolom parameter (seperti versi lama)
+  names(res_expanded) <- gsub("\\..*$", "", names(res_expanded))
+  
+  # --- TOP 3 MODELS berdasarkan AIC
+  res3 <- res_expanded %>% 
+    arrange(AIC) %>% 
+    slice_head(n = min(3, nrow(.)))
+  
+  cat("Top 3 distributions untuk", program_name, ":\n")
+  print(res3)
+  
+  # --- SIMPAN KE GLOBAL ENVIRONMENT (struktur seperti versi lama)
+  if (nrow(res3) > 0) {
+    param_cols <- setdiff(names(res3), c("Program", "Model", "AIC", "BIC"))
+    
+    sev_params_list <- setNames(
+      lapply(seq_len(nrow(res3)), function(i) {
+        v <- as.numeric(res3[i, param_cols, drop = TRUE])
+        names(v) <- param_cols
+        v
+      }),
+      res3$Model
+    )
+    
+    # Random generators (kombinasi versi lama dan baru)
+    sev_rgens <- list(
+      Lognormal   = function(n, e) rlnorm(n, meanlog = e["meanlog"], sdlog = e["sdlog"]),
+      Gamma       = function(n, e) rgamma(n, shape = e["shape"], rate = e["rate"]),
+      Weibull     = function(n, e) rweibull(n, shape = e["shape"], scale = e["scale"]),
+      Exponential = function(n, e) rexp(n, rate = e["rate"]),
+      Loglogistic = function(n, e) actuar::rllogis(n, shape = e["shape"], scale = e["scale"]),
+      BurrXII     = function(n, e) actuar::rburr(n, shape1 = e["shape1"], shape2 = e["shape2"], scale = e["scale"]),
+      InvGaussian = function(n, e) statmod::rinvgauss(n, mean = e["mean"], shape = e["shape"]),
+      Pareto      = function(n, e) actuar::rpareto(n, shape = e["shape"], scale = e["scale"]),
+      GenGamma    = function(n, e) flexsurv::rgengamma(n, mu = e["mu"], sigma = e["sigma"], Q = e["Q"])
+    )
+    
+    # Assign ke global environment (seperti versi lama)
+    assign(paste0("SEV_TOP3_", program_name), res3, envir = .GlobalEnv)
+    assign(paste0("SEV_PARAMS_", program_name), sev_params_list, envir = .GlobalEnv)
+    assign(paste0("SEV_RGENS_", program_name), sev_rgens, envir = .GlobalEnv)
+    
+    cat("✅ Berhasil menyimpan", nrow(res3), "top models untuk", program_name, "\n")
+  }
+  
+  # --- VISUALISASI (gabungan yang terbaik dari kedua versi)
+if (length(x) >= 5) {
+    # Buat plot AIC untuk semua model
+    aic_all <- tibble(
+      Model = names(fits_clean),
+      AIC = sapply(fits_clean, function(f) f$aic)
+    ) %>% arrange(AIC)
+    
+    p_aic <- ggplot(aic_all, aes(x = reorder(Model, AIC), y = AIC, fill = Model)) +
+      geom_col() +
+      geom_text(aes(label = sprintf("%.1f", AIC)), hjust = -0.1, size = 3) +
+      coord_flip() +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(
+        x = NULL, 
+        y = "AIC Value"
+      ) +
+      theme_minimal() +
+      theme(
+        legend.position = "none",
+        plot.margin = margin(5.5, 20, 5.5, 5.5)
+      )
+    
+    print(p_aic)  # Tampilkan plot
+  }
+  
+  return(res3)
+}
+
+# -------------------------------------------------
+# Loop untuk semua file (tetap sama)
+# -------------------------------------------------
+file_folder <- "D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/"
+file_names <- c("data JP 2015-2023.csv")
+
+Sev_model_JP <- map_dfr(file_names, function(fname) {
+  prog <- str_remove(fname, "data | 2015-2023.csv")
+  tryCatch({
+    result <- fit_exposure_models_integrated(file.path(file_folder, fname), prog)
+    if (is.null(result)) {
+      tibble(Program = prog, Status = "Failed")
+    } else {
+      result
+    }
+  }, error = function(e) {
+    message("Error: ", e$message)
+    tibble(Program = prog, Status = paste("Error:", e$message))
+  })
+})
+
+print(Sev_model_JP)
+```
+Fitting Distribusi untuk Kasus menggunakan GLM
+Versi deepseek
+```{r}
+analyze_jp_complete <- function(data_df,
+                                program_name = "JP",
+                                train_years = 2016:2023,
+                                predict_year = 2024,
+                                min_rows = 5,
+                                verbose = TRUE) {
+  
+  # Validasi dan persiapan data (sama seperti sebelumnya)
+  if (!is.data.frame(data_df)) stop("data_df harus berupa data.frame")
+  required_cols <- c("Tahun", "Kasus", "Peserta_aktif")
+  if (!all(required_cols %in% names(data_df))) {
+    stop("data_df harus memiliki kolom: Tahun, Kasus, Peserta_aktif")
+  }
+  
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun) %>%
+    mutate(Rate = Kasus / Peserta_aktif)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  if (any(df_train$Kasus <= 0)) {
+  stop("Data training mengandung Kasus <= 0, tidak compatible dengan log-link")
+}
+if (any(df_train$Peserta_aktif <= 0)) {
+  stop("Peserta_aktif <= 0 ditemukan")
+}
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  if (nrow(df_train) < min_rows) {
+    warning("Data tidak cukup untuk memodelkan program ", program_name)
+    return(NULL)
+  }
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  if (verbose) {
+    cat("\n======================================================\n")
+    cat("Menganalisis data JKK (KECELAKAAN KERJA)\n")
+    cat("======================================================\n")
+    cat("Range Rate:", round(min(df_train$Rate, na.rm = TRUE), 4), "-", 
+        round(max(df_train$Rate, na.rm = TRUE), 4), "\n")
+  }
+  
+  # ------------------------------------------------------------------
+  # MODEL FITTING (5 MODEL)
+  # ------------------------------------------------------------------
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), data = df_train)
+  
+  m_pois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = poisson(link = "log"), data = df_train)
+  
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  m_bin <- glm(cbind(Kasus, Peserta_aktif - Kasus) ~ Tahun_c, 
+               family = binomial(link = "logit"), data = df_train)
+  
+  m_quasipois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                     family = quasipoisson(link = "log"), data = df_train)
+  
+  # ------------------------------------------------------------------
+  # VALIDASI MODEL
+  # ------------------------------------------------------------------
+  
+  # Check overdispersion
+  dispersion_pois <- sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+  
+  if (verbose) {
+    cat("\nDiagnostic Model:\n")
+    cat("- Overdispersion Poisson:", round(dispersion_pois, 2), "\n")
+    if (dispersion_pois > 1.5) {
+      cat("→ OVERDISPERSION terdeteksi! Pertimbangkan Negative Binomial/Quasi-Poisson\n")
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # PEMILIHAN MODEL BERDASARKAN AIC
+  # ------------------------------------------------------------------
+  aic_values <- c(
+  AIC(m_lm_2), AIC(m_pois), AIC(m_nb), AIC(m_bin),
+  NA  # quasipoisson no AIC
+)
+
+aic_df <- tibble::tibble(
+  Program = program_name,
+  model = c("m_lm_2", "m_pois", "m_nb", "m_bin", "m_quasipois"),
+  aic = aic_values,
+  valid_aic = !is.na(aic_values)
+) %>% 
+  dplyr::filter(valid_aic) %>%
+  dplyr::select(-valid_aic) %>%
+  dplyr::arrange(aic) %>%
+  # Tambahkan quasipoisson terpisah
+  bind_rows(tibble::tibble(
+    Program = program_name,
+    model = "m_quasipois",
+    aic = NA
+  ))
+  
+  if (verbose) {
+    cat("\nPerbandingan AIC:\n")
+    print(aic_df)
+  }
+  
+  # Pilih model terbaik
+  get_model <- function(name) {
+    switch(name,
+           m_lm_2 = m_lm_2,
+           m_pois = m_pois,
+           m_nb = m_nb,
+           m_bin = m_bin,
+           m_quasipois = m_quasipois)
+  }
+  
+  best_name <- aic_df$model[1]
+  second_best <- aic_df$model[2]
+  m_best <- get_model(best_name)
+  m_second_best <- get_model(second_best)
+  
+  # ------------------------------------------------------------------
+  # PREDIKSI DENGAN CI YANG TEPAT
+  # ------------------------------------------------------------------
+  predict_with_ci_complete <- function(model, newdata) {
+  cls <- class(model)[1]
+  fam <- family(model)
+  N <- newdata$Peserta_aktif
+  
+  if (anyNA(N) || nrow(newdata) == 0) {
+    return(data.frame(fit = NA_real_, lo = NA_real_, hi = NA_real_))
+  }
+  
+  # ------------------------------------------------------------------
+  # 1. MODEL BINOMIAL
+  # ------------------------------------------------------------------
+  if (cls == "glm" && fam$family == "binomial") {
+    pr <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr$fit)
+    se <- as.numeric(pr$se.fit)
+    
+    # Transformasi dari logit ke probability
+    p_hat <- plogis(eta)
+    p_lo <- plogis(eta - 1.96 * se)
+    p_hi <- plogis(eta + 1.96 * se)
+    
+    # Convert ke count scale
+    return(data.frame(
+      fit = p_hat * N,
+      lo = p_lo * N, 
+      hi = p_hi * N
+    ))
+    
+  # ------------------------------------------------------------------
+  # 2. MODEL GAUSSIAN DENGAN LOG-LINK (m_lm_2)
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "gaussian" && fam$link == "log") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Prediksi point estimate di response scale
+    fit_count <- exp(eta)
+    
+    # Delta Method untuk variance pada response scale
+    # Var(exp(eta)) ≈ [exp(eta)]² * Var(eta)
+    var_count <- (fit_count^2) * (se_eta^2)
+    se_count <- sqrt(var_count)
+    
+    # Normal approximation CI pada response scale
+    lo <- fit_count - 1.96 * se_count
+    hi <- fit_count + 1.96 * se_count
+    lo <- pmax(lo, 0)  # Pastikan tidak negatif
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 3. MODEL POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "poisson") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # CI pada log scale, kemudian exponentiate
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 4. MODEL NEGATIVE BINOMIAL
+  # ------------------------------------------------------------------
+  } else if (cls == "negbin") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Sama seperti Poisson - CI pada log scale
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 5. MODEL QUASI-POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "quasipoisson") {
+    # Quasipoisson tidak memiliki likelihood lengkap, 
+    # jadi kita gunakan approximation dengan t-distribution
+    
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Degrees of freedom untuk t-distribution
+    df_residual <- df.residual(model)
+    t_value <- qt(0.975, df_residual)
+    
+    fit_count <- exp(eta)
+    lo <- exp(eta - t_value * se_eta)
+    hi <- exp(eta + t_value * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 6. FALLBACK UNTUK MODEL LAINNYA
+  # ------------------------------------------------------------------
+  } else {
+    warning("Model type ", cls, " dengan family ", fam$family, " tidak dikenali. Menggunakan prediksi sederhana.")
+    pr <- predict(model, newdata = newdata, type = "response")
+    return(data.frame(
+      fit = as.numeric(pr),
+      lo = NA_real_,
+      hi = NA_real_
+    ))
+  }
+  }
+  
+  pred_out <- NULL
+  if (nrow(df_predict) > 0) {
+    pr_best <- predict_with_ci_complete(m_best, df_predict)
+    pr_second <- predict_with_ci_complete(m_second_best, df_predict)
+    
+    pred_out <- df_predict %>%
+      dplyr::transmute(
+        Program = program_name,
+        Tahun, 
+        Peserta_Aktif = Peserta_aktif,
+        Kasus_Asli = Kasus,
+        Rate_Asli = round(Kasus/Peserta_aktif, 6),
+        Prediksi_Best = round(pr_best$fit),
+        Low_Best = round(pr_best$lo),
+        High_Best = round(pr_best$hi),
+        Prediksi_Second = round(pr_second$fit),
+        Low_Second = round(pr_second$lo),
+        High_Second = round(pr_second$hi),
+        Model_Best = best_name,
+        Model_Second = second_best
+      )
+    
+    if (verbose) {
+      cat("\nPrediksi untuk Tahun", predict_year, ":\n")
+      print(pred_out)
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # VISUALISASI & OUTPUT
+  # ------------------------------------------------------------------
+  # Helper function untuk fitted values
+  to_count_pred <- function(model, newdata) {
+    cls <- class(model)[1]
+    N <- newdata$Peserta_aktif
+    
+    if (cls == "glm" && family(model)$family == "binomial"){
+      prob_pred <- predict(model, newdata = newdata, type = "response")
+      as.numeric(prob_pred * N)
+    } else {
+      as.numeric(predict(model, newdata = newdata, type = "response"))
+    }
+  }
+  
+  fitted_hist <- df_train %>%
+    dplyr::mutate(
+      .pred_best = to_count_pred(m_best, df_train),
+      .pred_second_best = to_count_pred(m_second_best, df_train),
+      Program = program_name
+    )
+  
+  fitted_long <- fitted_hist %>%
+    tidyr::pivot_longer(cols = c(.pred_best, .pred_second_best),
+                        names_to = "Model", values_to = "Fitted") %>%
+    dplyr::mutate(Model = dplyr::recode(Model,
+                                        .pred_best = best_name,
+                                        .pred_second_best = second_best))
+  
+  colors <- c("m_lm_2" = "#E41A1C", "m_pois" = "#377EB8", "m_nb" = "#4DAF4A", 
+              "m_bin" = "#FF7F00", "m_quasipois" = "#984EA3")
+  lines <- c("m_lm_2" = "dashed", "m_pois" = "dotted", "m_nb" = "dotdash", 
+             "m_bin" = "longdash", "m_quasipois" = "twodash")
+  
+  plt <- ggplot(fitted_long, aes(x = Tahun)) +
+    geom_point(aes(y = Kasus), color = "black", size = 2, shape = 1) +
+    geom_line(aes(y = Kasus), color = "black", linetype = "solid") +
+    geom_line(aes(y = Fitted, color = Model, linetype = Model), size = 1) +
+    scale_color_manual(values = colors) +
+    scale_linetype_manual(values = lines) +
+    labs(title = paste("Perbandingan Fitted -", program_name),
+         subtitle = paste("Best:", best_name, "| Second:", second_best, 
+                         "| Overdispersion:", round(dispersion_pois, 2)),
+         y = "Jumlah Kasus", x = "Tahun") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+  
+  if (verbose) print(plt)
+  
+  # Return results
+  list(
+    program = program_name,
+    aic_table = aic_df,
+    models = list(
+      m_lm_2 = m_lm_2,
+      m_pois = m_pois, 
+      m_nb = m_nb,
+      m_bin = m_bin,
+      m_quasipois = m_quasipois
+    ),
+    best_model_name = best_name,
+    second_best = second_best,
+    prediction = pred_out,
+    fitted_hist = fitted_hist,
+    prediction = pred_out,
+    plot = plt
+  )
+}
+
+# Contoh penggunaan
+result_jp <- analyze_jp_complete(data_JP, verbose = TRUE)
+```
+
+Simulasi dengan model terbaik dari Kasus dan Severity
+```{r}
+# ======================================================
+# UTILITAS SIMULASI UNTUK SEMUA MODEL FREKUENSI
+# ======================================================
+
+.robust_get_severity <- function(prefix, program) {
+  nm_try <- c(paste0(prefix, program), paste0(prefix, program, " 2015-2023.csv"))
+  for (nm in nm_try) if (exists(nm, envir = .GlobalEnv)) return(get(nm, envir = .GlobalEnv))
+  stop("Objek ", paste(nm_try, collapse=" / "), " tidak ditemukan. Jalankan fit_exposure_models() dulu.")
+}
+
+.simulate_severity_composite <- function(program_name, freq_sim, n_sims = length(freq_sim)) {
+  # Ambil objek severity
+  top3_tbl  <- .robust_get_severity("SEV_TOP3_", program_name)
+  params_ls <- .robust_get_severity("SEV_PARAMS_", program_name)
+  rgens     <- .robust_get_severity("SEV_RGENS_", program_name)
+  
+  cat("Available severity models:", paste(top3_tbl$Model, collapse = ", "), "\n")
+  
+  # Simulasi untuk setiap model severity
+  per_model_results <- list()
+  per_model_summary <- list()
+  
+  for (i in seq_len(nrow(top3_tbl))) {
+    mod <- top3_tbl$Model[i]
+    params <- .get_parameters(mod, params_ls)
+    rfn <- rgens[[mod]]
+    
+    if (is.null(rfn) || is.null(params)) {
+      warning("Skip model ", mod, " - parameters or generator not available")
+      next
+    }
+    
+    cat("Simulating", mod, "with params:", paste(names(params), "=", round(unlist(params), 2), collapse = ", "), "\n")
+    
+    # PERBAIKAN: Gunakan approach yang lebih aman
+    totals <- numeric(n_sims)
+    
+    for (j in 1:n_sims) {
+      n_claims <- freq_sim[j]
+      if (n_claims > 0) {
+        # Generate individual claims menggunakan parameter yang tepat
+        if (mod == "Lognormal") {
+          individual_claims <- rlnorm(n_claims, meanlog = params[["meanlog"]], sdlog = params[["sdlog"]])
+        } else if (mod == "Gamma") {
+          individual_claims <- rgamma(n_claims, shape = params[["shape"]], rate = params[["rate"]])
+        } else if (mod == "Weibull") {
+          individual_claims <- rweibull(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "Loglogistic") {
+          individual_claims <- actuar::rllogis(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "GenGamma") {
+          individual_claims <- flexsurv::rgengamma(n_claims, mu = params[["mu"]], sigma = params[["sigma"]], Q = params[["Q"]])
+        } else if (mod == "BurrXII") {
+          individual_claims <- actuar::rburr(n_claims, shape1 = params[["shape1"]], shape2 = params[["shape2"]], scale = params[["scale"]])
+        } else if (mod == "Pareto") {
+          individual_claims <- actuar::rpareto(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "InvGaussian") {
+          individual_claims <- statmod::rinvgauss(n_claims, mean = params[["mean"]], shape = params[["shape"]])
+        } else {
+          warning("Unknown model:", mod)
+          individual_claims <- 0
+        }
+        totals[j] <- sum(individual_claims)
+      } else {
+        totals[j] <- 0
+      }
+    }
+    
+    # Simpan hasil detail
+    df_res <- tibble::tibble(
+      sim_id = seq_len(n_sims), 
+      freq_simulated = freq_sim, 
+      total_claim = totals
+    )
+    per_model_results[[mod]] <- df_res
+    
+    # Simpan summary
+    per_model_summary[[mod]] <- tibble::tibble(
+      Program = program_name,
+      Severity_Model = mod,
+      Severity_AIC = top3_tbl$AIC[i],
+      Mean_Freq = mean(freq_sim),
+      SD_Freq = sd(freq_sim),
+      Mean_Total_Claim = mean(totals),
+      Variance_Total_Claim = var(totals),
+      SD_Total_Claim = sd(totals),
+      P50_Total_Claim = median(totals),
+      P95_Total_Claim = unname(quantile(totals, 0.95)),
+      P99_Total_Claim = unname(quantile(totals, 0.99))
+    )
+  }
+  
+  if (length(per_model_summary) == 0) {
+    stop("Semua model Top-3 severity gagal divalidasi/disimulasi untuk program ", program_name)
+  }
+  
+  list(
+    detailed_results = per_model_results,
+    summary_stats = dplyr::bind_rows(per_model_summary)
+  )
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL GAUSSIAN LOG-LINK (m_lm_2)
+# ======================================================
+
+simulate_frequency_lm <- function(data_df, program_name,
+                                  train_years = 2016:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000, 
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Gaussian dengan log-link
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), 
+                data = df_train)
+  
+  # Prediksi untuk tahun target
+  pred_link <- predict(m_lm_2, newdata = df_predict, type = "link", se.fit = TRUE)
+  eta_hat <- as.numeric(pred_link$fit)
+  se_eta <- as.numeric(pred_link$se.fit)
+  sigma_residual <- sigma(m_lm_2)
+  
+  # Simulasi frekuensi dengan uncertainty parameter
+  set.seed(seed)
+  
+  # PERBAIKAN KRITIS: Gabungkan parameter uncertainty dan process uncertainty
+  # 1. Draw parameter uncertainty
+  eta_sim <- rnorm(n_sims, mean = eta_hat, sd = se_eta)
+  
+  # 2. Draw process uncertainty dan transform ke response scale
+  mean_sim <- exp(eta_sim)
+  freq_sim <- rpois(n_sims, lambda = mean_sim)
+  
+  # Validasi dan batasi outliers
+  freq_sim <- pmin(freq_sim, quantile(freq_sim, 0.999))
+  
+  cat("PERBAIKAN: Simulasi Gaussian dengan process uncertainty\n")
+  cat("Point prediction:", round(exp(eta_hat)), "\n")
+  cat("Simulated mean:", round(mean(freq_sim)), "SD:", round(sd(freq_sim)), "\n")
+  cat("Sigma residual:", round(sigma_residual), "\n")
+  
+  return(list(
+    frequency_model = m_lm_2,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      eta_hat = eta_hat,
+      mu_2024 = exp(eta_hat),
+      sigma_residual = sigma_residual,
+      se_eta = se_eta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL NEGATIVE BINOMIAL (m_nb)
+# ======================================================
+
+simulate_frequency_nb <- function(data_df, program_name,
+                                  train_years = 2016:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000,
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Negative Binomial
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  # Prediksi mean untuk 2024
+  mu_2024 <- as.numeric(predict(m_nb, newdata = df_predict, type = "response"))
+  theta <- m_nb$theta
+  
+  # Simulasi frekuensi dari Negative Binomial
+  set.seed(seed)
+  freq_sim <- rnbinom(n = n_sims, size = theta, mu = mu_2024)
+  
+  return(list(
+    frequency_model = m_nb,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      mu_2024 = mu_2024,
+      theta = theta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# FUNGSI UTAMA: SIMULASI KOMPOSIT LENGKAP
+# ======================================================
+
+simulate_composite_analysis <- function(data_df, program_name,
+                                       frequency_models = c("lm", "nb"),
+                                       n_sims = 1000,
+                                       seed = 123) {
+  
+  results <- list()
+  
+  # Simulasi untuk setiap model frekuensi
+  for (freq_model in frequency_models) {
+    cat("=== SIMULASI MODEL FREKUENSI:", toupper(freq_model), "===\n")
+    
+    if (freq_model == "lm") {
+      freq_result <- simulate_frequency_lm(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Gaussian_LogLink"
+    } else if (freq_model == "nb") {
+      freq_result <- simulate_frequency_nb(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Negative_Binomial"
+    } else {
+      stop("Model frekuensi tidak dikenali: ", freq_model)
+    }
+    
+    # Simulasi severity composite
+    severity_result <- .simulate_severity_composite(
+      program_name, freq_result$frequency_simulated, n_sims
+    )
+    
+    # Gabungkan hasil
+    results[[model_name]] <- list(
+      frequency_model = freq_result$frequency_model,
+      frequency_simulated = freq_result$frequency_simulated,
+      frequency_params = freq_result$frequency_params,
+      severity_results = severity_result$detailed_results,
+      severity_summary = severity_result$summary_stats,
+      composite_summary = severity_result$summary_stats %>%
+        mutate(
+          Frequency_Model = model_name,
+          Expected_Total_Claim = Mean_Total_Claim,
+          Variance_Total_Claim = Variance_Total_Claim
+        )
+    )
+    
+    cat("Selesai simulasi untuk model", model_name, "\n\n")
+  }
+  
+  return(results)
+}
+
+# ======================================================
+# ANALISIS HASIL SIMULASI
+# ======================================================
+
+analyze_simulation_results <- function(simulation_results) {
+  
+  # Ekstrak semua summary
+  all_summaries <- list()
+  
+  for (model_name in names(simulation_results)) {
+    model_result <- simulation_results[[model_name]]
+    
+    for (severity_model in names(model_result$severity_results)) {
+      severity_data <- model_result$severity_results[[severity_model]]
+      
+      total_claims <- severity_data$total_claim
+      
+      summary_row <- tibble::tibble(
+        Frequency_Model = model_name,
+        Severity_Model = severity_model,
+        N_Simulations = length(total_claims),
+        Expected_Frequency = mean(severity_data$freq_simulated),
+        Expected_Total_Claim = mean(total_claims),
+        Variance_Total_Claim = var(total_claims),
+        SD_Total_Claim = sd(total_claims),
+        CV_Total_Claim = sd(total_claims) / mean(total_claims),
+        P05_Total_Claim = quantile(total_claims, 0.05),
+        P50_Total_Claim = median(total_claims),
+        P95_Total_Claim = quantile(total_claims, 0.95),
+        P99_Total_Claim = quantile(total_claims, 0.99),
+        Min_Total_Claim = min(total_claims),
+        Max_Total_Claim = max(total_claims)
+      )
+      
+      all_summaries[[paste(model_name, severity_model)]] <- summary_row
+    }
+  }
+  
+  final_summary <- dplyr::bind_rows(all_summaries)
+  
+  # Tampilkan hasil
+  cat("=== SIMULATION VALIDATION ===\n")
+  cat("Number of simulations per model:", length(simulation_results[[1]]$severity_results[[1]]$total_claim), "\n")
+  cat("Models compared:", paste(names(simulation_results), collapse = ", "), "\n")
+  print(final_summary)
+  
+  # Visualisasi distribusi total klaim
+  plot_data <- purrr::map_dfr(names(simulation_results), function(freq_model) {
+    purrr::map_dfr(names(simulation_results[[freq_model]]$severity_results), function(sev_model) {
+      data <- simulation_results[[freq_model]]$severity_results[[sev_model]]
+      tibble(
+        Frequency_Model = freq_model,
+        Severity_Model = sev_model,
+        Total_Claim = data$total_claim
+      )
+    })
+  })
+  
+  p <- ggplot(plot_data, aes(x = Total_Claim, fill = Frequency_Model)) +
+    geom_density(alpha = 0.6) +
+    facet_wrap(~Severity_Model, scales = "free") +
+    labs(
+      title = "Distribusi Total Klaim berdasarkan Model",
+      x = "Total Klaim (Juta Rupiah)",
+      y = "Density"
+    ) +
+    theme_minimal()
+  
+  print(p)
+  
+  return(list(
+    summary_table = final_summary,
+    plot_data = plot_data
+  ))
+}
+
+# ======================================================
+# CONTOH PENGGUNAAN
+# ======================================================
+
+# Jalankan simulasi komposit untuk kedua model frekuensi
+composite_results <- simulate_composite_analysis(
+  data_df = data_JP,
+  program_name = "JP",
+  frequency_models = c("lm", "nb"),  # Model terbaik dan kedua terbaik
+  n_sims = 1000,
+  seed = 123
+)
+
+# Analisis hasil
+analysis_results <- analyze_simulation_results(composite_results)
+
+# Akses hasil detail
+cat("\n=== DETAIL HASIL SIMULASI ===\n")
+
+# Untuk model Gaussian Log-Link
+cat("\nModel Frekuensi Terbaik (Gaussian Log-Link):\n")
+print(composite_results$Gaussian_LogLink$composite_summary)
+
+# Untuk model Negative Binomial  
+cat("\nModel Frekuensi Kedua Terbaik (Negative Binomial):\n")
+print(composite_results$Negative_Binomial$composite_summary)
+
+# Simpan hasil untuk analisis lebih lanjut
+final_comparison <- analysis_results$summary_table %>%
+  arrange(Frequency_Model, Expected_Total_Claim)
+
+print(final_comparison)
+```
+
+#JHT 
+versi baru
+```{r}
+# Fungsi helper untuk ekstraksi parameter yang konsisten
+.get_parameters <- function(model_name, param_list) {
+  params <- param_list[[model_name]]
+  
+  if (model_name == "Lognormal") {
+    return(list(meanlog = params["meanlog"], sdlog = params["sdlog"]))
+  } else if (model_name == "Gamma") {
+    return(list(shape = params["shape"], rate = params["rate"]))
+  } else if (model_name == "Weibull") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "Loglogistic") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "GenGamma") {
+    return(list(mu = params["mu"], sigma = params["sigma"], Q = params["Q"]))
+  } else if (model_name == "BurrXII") {
+    return(list(shape1 = params["shape1"], shape2 = params["shape2"], scale = params["scale"]))
+  } else if (model_name == "Pareto") {
+    return(list(shape = params["shape"], scale = params["scale"]))
+  } else if (model_name == "InvGaussian") {
+    return(list(mean = params["mean"], shape = params["shape"]))
+  } else if (model_name == "Exponential") {
+    return(list(rate = params["rate"]))
+  } else {
+    warning("Unknown model:", model_name)
+    return(NULL)
+  }
+}
+
+# Fungsi utama yang terintegrasi
+fit_exposure_models_integrated <- function(file_path, program_name, year_min = 2015, year_max = 2023) {
+  message("Processing: ", program_name)
+  
+  # --- Baca dan persiapkan data (konsisten dengan versi lama)
+  df <- read.csv(file_path, check.names = FALSE) %>%
+    dplyr::select(Tahun, Kasus, Klaim_Milliar) %>%
+    arrange(Tahun) %>%
+    mutate(exposure = Klaim_Milliar / Kasus * 1e6) %>%  # Sama seperti versi lama
+    filter(Tahun >= year_min & Tahun <= year_max)
+  
+  x <- df$exposure
+  x <- x[is.finite(x) & !is.na(x) & x > 0]
+  
+  if (length(x) < 5) {
+    warning("Terlalu sedikit data observasi: ", length(x))
+    return(NULL)
+  }
+  
+  cat("Data summary - N:", length(x), "Mean:", round(mean(x), 2), 
+      "SD:", round(sd(x), 2), "CV:", round(sd(x)/mean(x), 4), "\n")
+  
+  # --- STRATEGI FITTING ROBUST (gabungan versi lama dan baru)
+  fits <- list()
+  
+  # 1. LOGNORMAL - dengan fallback MOM
+  fits$Lognormal <- tryCatch({
+    fitdistrplus::fitdist(x, "lnorm", method = "mle")
+  }, error = function(e) {
+    meanlog <- log(mean(x)) - 0.5 * log(1 + (sd(x)/mean(x))^2)
+    sdlog <- sqrt(log(1 + (sd(x)/mean(x))^2))
+    list(
+      estimate = c(meanlog = meanlog, sdlog = sdlog),
+      loglik = sum(dlnorm(x, meanlog, sdlog, log = TRUE)),
+      aic = -2 * sum(dlnorm(x, meanlog, sdlog, log = TRUE)) + 4,
+      distname = "lnorm"
+    )
+  })
+  
+  # 2. GAMMA - dengan fallback MOM
+  fits$Gamma <- tryCatch({
+    fitdistrplus::fitdist(x, "gamma", method = "mle")
+  }, error = function(e) {
+    shape <- mean(x)^2 / var(x)
+    rate <- mean(x) / var(x)
+    list(
+      estimate = c(shape = shape, rate = rate),
+      loglik = sum(dgamma(x, shape = shape, rate = rate, log = TRUE)),
+      aic = -2 * sum(dgamma(x, shape = shape, rate = rate, log = TRUE)) + 4,
+      distname = "gamma"
+    )
+  })
+  
+  # 3. WEIBULL - dengan fallback MOM
+  fits$Weibull <- tryCatch({
+    fitdistrplus::fitdist(x, "weibull", method = "mle")
+  }, error = function(e) {
+    cv <- sd(x)/mean(x)
+    find_shape <- function(shape) {
+      gamma2 <- gamma(1 + 2/shape)
+      gamma1_sq <- gamma(1 + 1/shape)^2
+      return(abs(gamma2/gamma1_sq - 1 - cv^2))
+    }
+    shape_opt <- optimize(find_shape, lower = 0.1, upper = 50)$minimum
+    scale <- mean(x) / gamma(1 + 1/shape_opt)
+    list(
+      estimate = c(shape = shape_opt, scale = scale),
+      loglik = sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)),
+      aic = -2 * sum(dweibull(x, shape = shape_opt, scale = scale, log = TRUE)) + 4,
+      distname = "weibull"
+    )
+  })
+  
+  # 4. EXPONENTIAL (tetap sederhana seperti versi lama)
+  fits$Exponential <- tryCatch({
+    fitdistrplus::fitdist(x, "exp")
+  }, error = function(e) NULL)
+  
+  # 5. LOGLOGISTIC
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Loglogistic <- tryCatch({
+      fitdistrplus::fitdist(x, "llogis", method = "mle")
+    }, error = function(e) {
+      log_x <- log(x)
+      shape <- pi / (sd(log_x) * sqrt(3))
+      scale <- exp(mean(log_x))
+      list(
+        estimate = c(shape = shape, scale = scale),
+        loglik = sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)),
+        aic = -2 * sum(actuar::dllogis(x, shape = shape, scale = scale, log = TRUE)) + 4,
+        distname = "llogis"
+      )
+    })
+  }
+  
+  # 6. BURR TYPE XII (dengan improvement error handling)
+  if (requireNamespace("actuar", quietly = TRUE) && length(x) >= 6) {
+    fits$BurrXII <- tryCatch({
+      fitdistrplus::fitdist(x, "burr", 
+                           start = list(shape1 = 2, shape2 = 2, scale = median(x)),
+                           method = "mle", lower = c(0.1, 0.1, min(x)*0.5),
+                           control = list(maxit = 1000))
+    }, error = function(e) {
+      message("Burr fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 7. INVERSE GAUSSIAN
+  if (requireNamespace("statmod", quietly = TRUE)) {
+    fits$InvGaussian <- tryCatch({
+      mu0 <- mean(x)
+      lam0 <- if (var(x) > 0) mu0^3/var(x) else mu0^3
+      fitdistrplus::fitdist(x, "invgauss", 
+                           start = list(mean = mu0, shape = lam0),
+                           method = "mle")
+    }, error = function(e) {
+      message("InvGaussian fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 8. PARETO
+  if (requireNamespace("actuar", quietly = TRUE)) {
+    fits$Pareto <- tryCatch({
+      start_scale <- max(min(x)*0.9, .Machine$double.eps)
+      fitdistrplus::fitdist(x, "pareto", 
+                           start = list(shape = 1.5, scale = start_scale),
+                           method = "mle")
+    }, error = function(e) {
+      message("Pareto fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # 9. GENERALIZED GAMMA (dengan flexsurv - seperti versi lama tapi lebih robust)
+  if (requireNamespace("flexsurv", quietly = TRUE)) {
+    fits$GenGamma <- tryCatch({
+      ff <- flexsurv::flexsurvreg(Surv(x) ~ 1, dist = "gengamma", 
+                                  method = "BFGS",
+                                  control = list(maxit = 1000, reltol = 1e-6))
+      list(
+        estimate = c(mu = coef(ff)["mu"], sigma = exp(coef(ff)["sigma"]), Q = coef(ff)["Q"]),
+        loglik = ff$loglik,
+        aic = AIC(ff),
+        distname = "gengamma"
+      )
+    }, error = function(e) {
+      message("GenGamma fitting failed: ", e$message)
+      NULL
+    })
+  }
+  
+  # Filter NULL results
+  fits_clean <- fits[!vapply(fits, is.null, logical(1))]
+  
+  if (length(fits_clean) == 0) {
+    warning("Tidak ada distribusi yang berhasil di-fit")
+    return(NULL)
+  }
+  
+  cat("Berhasil fitting", length(fits_clean), "distribusi\n")
+  
+  # --- EVALUASI MODEL (konsisten dengan versi lama)
+  aic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    AIC = sapply(fits_clean, function(f) f$aic)
+  )
+  
+  # Hitung BIC seperti versi lama
+  bic_tbl <- tibble(
+    Program = program_name,
+    Model = names(fits_clean),
+    BIC = sapply(fits_clean, function(f) {
+      k <- length(f$estimate)
+      n <- length(x)
+      -2 * f$loglik + k * log(n)
+    })
+  )
+  
+  # Gabungkan AIC dan BIC
+  res_expanded <- left_join(aic_tbl, bic_tbl, by = c("Program", "Model"))
+  
+  # --- EKSTRAKSI PARAMETER dengan penamaan yang konsisten
+  extract_params <- function(model_name) {
+    f <- fits_clean[[model_name]]
+    if (!is.null(f)) {
+      return(as.list(f$estimate))
+    }
+    list()
+  }
+  
+  res_expanded <- res_expanded %>%
+    rowwise() %>%
+    mutate(param_list = list(extract_params(Model))) %>%
+    unnest_wider(param_list) %>%
+    ungroup()
+  
+  # Normalisasi nama kolom parameter (seperti versi lama)
+  names(res_expanded) <- gsub("\\..*$", "", names(res_expanded))
+  
+  # --- TOP 3 MODELS berdasarkan AIC
+  res3 <- res_expanded %>% 
+    arrange(AIC) %>% 
+    slice_head(n = min(3, nrow(.)))
+  
+  cat("Top 3 distributions untuk", program_name, ":\n")
+  print(res3)
+  
+  # --- SIMPAN KE GLOBAL ENVIRONMENT (struktur seperti versi lama)
+  if (nrow(res3) > 0) {
+    param_cols <- setdiff(names(res3), c("Program", "Model", "AIC", "BIC"))
+    
+    sev_params_list <- setNames(
+      lapply(seq_len(nrow(res3)), function(i) {
+        v <- as.numeric(res3[i, param_cols, drop = TRUE])
+        names(v) <- param_cols
+        v
+      }),
+      res3$Model
+    )
+    
+    # Random generators (kombinasi versi lama dan baru)
+    sev_rgens <- list(
+      Lognormal   = function(n, e) rlnorm(n, meanlog = e["meanlog"], sdlog = e["sdlog"]),
+      Gamma       = function(n, e) rgamma(n, shape = e["shape"], rate = e["rate"]),
+      Weibull     = function(n, e) rweibull(n, shape = e["shape"], scale = e["scale"]),
+      Exponential = function(n, e) rexp(n, rate = e["rate"]),
+      Loglogistic = function(n, e) actuar::rllogis(n, shape = e["shape"], scale = e["scale"]),
+      BurrXII     = function(n, e) actuar::rburr(n, shape1 = e["shape1"], shape2 = e["shape2"], scale = e["scale"]),
+      InvGaussian = function(n, e) statmod::rinvgauss(n, mean = e["mean"], shape = e["shape"]),
+      Pareto      = function(n, e) actuar::rpareto(n, shape = e["shape"], scale = e["scale"]),
+      GenGamma    = function(n, e) flexsurv::rgengamma(n, mu = e["mu"], sigma = e["sigma"], Q = e["Q"])
+    )
+    
+    # Assign ke global environment (seperti versi lama)
+    assign(paste0("SEV_TOP3_", program_name), res3, envir = .GlobalEnv)
+    assign(paste0("SEV_PARAMS_", program_name), sev_params_list, envir = .GlobalEnv)
+    assign(paste0("SEV_RGENS_", program_name), sev_rgens, envir = .GlobalEnv)
+    
+    cat("✅ Berhasil menyimpan", nrow(res3), "top models untuk", program_name, "\n")
+  }
+  
+  # --- VISUALISASI (gabungan yang terbaik dari kedua versi)
+if (length(x) >= 5) {
+    # Buat plot AIC untuk semua model
+    aic_all <- tibble(
+      Model = names(fits_clean),
+      AIC = sapply(fits_clean, function(f) f$aic)
+    ) %>% arrange(AIC)
+    
+    p_aic <- ggplot(aic_all, aes(x = reorder(Model, AIC), y = AIC, fill = Model)) +
+      geom_col() +
+      geom_text(aes(label = sprintf("%.1f", AIC)), hjust = -0.1, size = 3) +
+      coord_flip() +
+      scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+      labs(
+        x = NULL, 
+        y = "AIC Value"
+      ) +
+      theme_minimal() +
+      theme(
+        legend.position = "none",
+        plot.margin = margin(5.5, 20, 5.5, 5.5)
+      )
+    
+    print(p_aic)  # Tampilkan plot
+  }
+  
+  return(res3)
+}
+# -------------------------------------------------
+# Loop untuk semua file (tetap sama)
+# -------------------------------------------------
+file_folder <- "D:/Justin/Dokumen UPH/UPH/aksel 3/ta/Codingan/Perapihan Data BPJS/"
+file_names <- c("data JHT 2015-2023.csv")
+
+Sev_model_JHT <- map_dfr(file_names, function(fname) {
+  prog <- str_remove(fname, "data | 2015-2023.csv")
+  tryCatch({
+    result <- fit_exposure_models_integrated(file.path(file_folder, fname), prog)
+    if (is.null(result)) {
+      tibble(Program = prog, Status = "Failed")
+    } else {
+      result
+    }
+  }, error = function(e) {
+    message("Error: ", e$message)
+    tibble(Program = prog, Status = paste("Error:", e$message))
+  })
+})
+
+print(Sev_model_JHT)
+```
+Fitting Distribusi untuk Kasus menggunakan GLM
+Versi deepseek
+```{r}
+analyze_jht_complete <- function(data_df,
+                                program_name = "JHT",
+                                train_years = 2015:2023,
+                                predict_year = 2024,
+                                min_rows = 5,
+                                verbose = TRUE) {
+  
+  # Validasi dan persiapan data (sama seperti sebelumnya)
+  if (!is.data.frame(data_df)) stop("data_df harus berupa data.frame")
+  required_cols <- c("Tahun", "Kasus", "Peserta_aktif")
+  if (!all(required_cols %in% names(data_df))) {
+    stop("data_df harus memiliki kolom: Tahun, Kasus, Peserta_aktif")
+  }
+  
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun) %>%
+    mutate(Rate = Kasus / Peserta_aktif)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  if (any(df_train$Kasus <= 0)) {
+  stop("Data training mengandung Kasus <= 0, tidak compatible dengan log-link")
+}
+if (any(df_train$Peserta_aktif <= 0)) {
+  stop("Peserta_aktif <= 0 ditemukan")
+}
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  if (nrow(df_train) < min_rows) {
+    warning("Data tidak cukup untuk memodelkan program ", program_name)
+    return(NULL)
+  }
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  if (verbose) {
+    cat("\n======================================================\n")
+    cat("Menganalisis data JKK (KECELAKAAN KERJA)\n")
+    cat("======================================================\n")
+    cat("Range Rate:", round(min(df_train$Rate, na.rm = TRUE), 4), "-", 
+        round(max(df_train$Rate, na.rm = TRUE), 4), "\n")
+  }
+  
+  # ------------------------------------------------------------------
+  # MODEL FITTING (5 MODEL)
+  # ------------------------------------------------------------------
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), data = df_train)
+  
+  m_pois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = poisson(link = "log"), data = df_train)
+  
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  m_bin <- glm(cbind(Kasus, Peserta_aktif - Kasus) ~ Tahun_c, 
+               family = binomial(link = "logit"), data = df_train)
+  
+  m_quasipois <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                     family = quasipoisson(link = "log"), data = df_train)
+  
+  # ------------------------------------------------------------------
+  # VALIDASI MODEL
+  # ------------------------------------------------------------------
+  
+  # Check overdispersion
+  dispersion_pois <- sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+  
+  if (verbose) {
+    cat("\nDiagnostic Model:\n")
+    cat("- Overdispersion Poisson:", round(dispersion_pois, 2), "\n")
+    if (dispersion_pois > 1.5) {
+      cat("→ OVERDISPERSION terdeteksi! Pertimbangkan Negative Binomial/Quasi-Poisson\n")
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # PEMILIHAN MODEL BERDASARKAN AIC
+  # ------------------------------------------------------------------
+  aic_values <- c(
+  AIC(m_lm_2), AIC(m_pois), AIC(m_nb), AIC(m_bin),
+  NA  # quasipoisson no AIC
+)
+
+aic_df <- tibble::tibble(
+  Program = program_name,
+  model = c("m_lm_2", "m_pois", "m_nb", "m_bin", "m_quasipois"),
+  aic = aic_values,
+  valid_aic = !is.na(aic_values)
+) %>% 
+  dplyr::filter(valid_aic) %>%
+  dplyr::select(-valid_aic) %>%
+  dplyr::arrange(aic) %>%
+  # Tambahkan quasipoisson terpisah
+  bind_rows(tibble::tibble(
+    Program = program_name,
+    model = "m_quasipois",
+    aic = NA
+  ))
+  
+  if (verbose) {
+    cat("\nPerbandingan AIC:\n")
+    print(aic_df)
+  }
+  
+  # Pilih model terbaik
+  get_model <- function(name) {
+    switch(name,
+           m_lm_2 = m_lm_2,
+           m_pois = m_pois,
+           m_nb = m_nb,
+           m_bin = m_bin,
+           m_quasipois = m_quasipois)
+  }
+  
+  best_name <- aic_df$model[1]
+  second_best <- aic_df$model[2]
+  m_best <- get_model(best_name)
+  m_second_best <- get_model(second_best)
+  
+  # ------------------------------------------------------------------
+  # PREDIKSI DENGAN CI YANG TEPAT
+  # ------------------------------------------------------------------
+  predict_with_ci_complete <- function(model, newdata) {
+  cls <- class(model)[1]
+  fam <- family(model)
+  N <- newdata$Peserta_aktif
+  
+  if (anyNA(N) || nrow(newdata) == 0) {
+    return(data.frame(fit = NA_real_, lo = NA_real_, hi = NA_real_))
+  }
+  
+  # ------------------------------------------------------------------
+  # 1. MODEL BINOMIAL
+  # ------------------------------------------------------------------
+  if (cls == "glm" && fam$family == "binomial") {
+    pr <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr$fit)
+    se <- as.numeric(pr$se.fit)
+    
+    # Transformasi dari logit ke probability
+    p_hat <- plogis(eta)
+    p_lo <- plogis(eta - 1.96 * se)
+    p_hi <- plogis(eta + 1.96 * se)
+    
+    # Convert ke count scale
+    return(data.frame(
+      fit = p_hat * N,
+      lo = p_lo * N, 
+      hi = p_hi * N
+    ))
+    
+  # ------------------------------------------------------------------
+  # 2. MODEL GAUSSIAN DENGAN LOG-LINK (m_lm_2)
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "gaussian" && fam$link == "log") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Prediksi point estimate di response scale
+    fit_count <- exp(eta)
+    
+    # Delta Method untuk variance pada response scale
+    # Var(exp(eta)) ≈ [exp(eta)]² * Var(eta)
+    var_count <- (fit_count^2) * (se_eta^2)
+    se_count <- sqrt(var_count)
+    
+    # Normal approximation CI pada response scale
+    lo <- fit_count - 1.96 * se_count
+    hi <- fit_count + 1.96 * se_count
+    lo <- pmax(lo, 0)  # Pastikan tidak negatif
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 3. MODEL POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "poisson") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # CI pada log scale, kemudian exponentiate
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 4. MODEL NEGATIVE BINOMIAL
+  # ------------------------------------------------------------------
+  } else if (cls == "negbin") {
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Sama seperti Poisson - CI pada log scale
+    fit_count <- exp(eta)
+    lo <- exp(eta - 1.96 * se_eta)
+    hi <- exp(eta + 1.96 * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 5. MODEL QUASI-POISSON
+  # ------------------------------------------------------------------
+  } else if (cls == "glm" && fam$family == "quasipoisson") {
+    # Quasipoisson tidak memiliki likelihood lengkap, 
+    # jadi kita gunakan approximation dengan t-distribution
+    
+    pr_link <- predict(model, newdata = newdata, type = "link", se.fit = TRUE)
+    eta <- as.numeric(pr_link$fit)
+    se_eta <- as.numeric(pr_link$se.fit)
+    
+    # Degrees of freedom untuk t-distribution
+    df_residual <- df.residual(model)
+    t_value <- qt(0.975, df_residual)
+    
+    fit_count <- exp(eta)
+    lo <- exp(eta - t_value * se_eta)
+    hi <- exp(eta + t_value * se_eta)
+    
+    return(data.frame(
+      fit = fit_count,
+      lo = lo,
+      hi = hi
+    ))
+    
+  # ------------------------------------------------------------------
+  # 6. FALLBACK UNTUK MODEL LAINNYA
+  # ------------------------------------------------------------------
+  } else {
+    warning("Model type ", cls, " dengan family ", fam$family, " tidak dikenali. Menggunakan prediksi sederhana.")
+    pr <- predict(model, newdata = newdata, type = "response")
+    return(data.frame(
+      fit = as.numeric(pr),
+      lo = NA_real_,
+      hi = NA_real_
+    ))
+  }
+  }
+  
+  pred_out <- NULL
+  if (nrow(df_predict) > 0) {
+    pr_best <- predict_with_ci_complete(m_best, df_predict)
+    pr_second <- predict_with_ci_complete(m_second_best, df_predict)
+    
+    pred_out <- df_predict %>%
+      dplyr::transmute(
+        Program = program_name,
+        Tahun, 
+        Peserta_Aktif = Peserta_aktif,
+        Kasus_Asli = Kasus,
+        Rate_Asli = round(Kasus/Peserta_aktif, 6),
+        Prediksi_Best = round(pr_best$fit),
+        Low_Best = round(pr_best$lo),
+        High_Best = round(pr_best$hi),
+        Prediksi_Second = round(pr_second$fit),
+        Low_Second = round(pr_second$lo),
+        High_Second = round(pr_second$hi),
+        Model_Best = best_name,
+        Model_Second = second_best
+      )
+    
+    if (verbose) {
+      cat("\nPrediksi untuk Tahun", predict_year, ":\n")
+      print(pred_out)
+    }
+  }
+  
+  # ------------------------------------------------------------------
+  # VISUALISASI & OUTPUT
+  # ------------------------------------------------------------------
+  # Helper function untuk fitted values
+  to_count_pred <- function(model, newdata) {
+    cls <- class(model)[1]
+    N <- newdata$Peserta_aktif
+    
+    if (cls == "glm" && family(model)$family == "binomial"){
+      prob_pred <- predict(model, newdata = newdata, type = "response")
+      as.numeric(prob_pred * N)
+    } else {
+      as.numeric(predict(model, newdata = newdata, type = "response"))
+    }
+  }
+  
+  fitted_hist <- df_train %>%
+    dplyr::mutate(
+      .pred_best = to_count_pred(m_best, df_train),
+      .pred_second_best = to_count_pred(m_second_best, df_train),
+      Program = program_name
+    )
+  
+  fitted_long <- fitted_hist %>%
+    tidyr::pivot_longer(cols = c(.pred_best, .pred_second_best),
+                        names_to = "Model", values_to = "Fitted") %>%
+    dplyr::mutate(Model = dplyr::recode(Model,
+                                        .pred_best = best_name,
+                                        .pred_second_best = second_best))
+  
+  colors <- c("m_lm_2" = "#E41A1C", "m_pois" = "#377EB8", "m_nb" = "#4DAF4A", 
+              "m_bin" = "#FF7F00", "m_quasipois" = "#984EA3")
+  lines <- c("m_lm_2" = "dashed", "m_pois" = "dotted", "m_nb" = "dotdash", 
+             "m_bin" = "longdash", "m_quasipois" = "twodash")
+  
+  plt <- ggplot(fitted_long, aes(x = Tahun)) +
+    geom_point(aes(y = Kasus), color = "black", size = 2, shape = 1) +
+    geom_line(aes(y = Kasus), color = "black", linetype = "solid") +
+    geom_line(aes(y = Fitted, color = Model, linetype = Model), size = 1) +
+    scale_color_manual(values = colors) +
+    scale_linetype_manual(values = lines) +
+    labs(title = paste("Perbandingan Fitted -", program_name),
+         subtitle = paste("Best:", best_name, "| Second:", second_best, 
+                         "| Overdispersion:", round(dispersion_pois, 2)),
+         y = "Jumlah Kasus", x = "Tahun") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+  
+  if (verbose) print(plt)
+  
+  # Return results
+  list(
+    program = program_name,
+    aic_table = aic_df,
+    models = list(
+      m_lm_2 = m_lm_2,
+      m_pois = m_pois, 
+      m_nb = m_nb,
+      m_bin = m_bin,
+      m_quasipois = m_quasipois
+    ),
+    best_model_name = best_name,
+    second_best = second_best,
+    prediction = pred_out,
+    fitted_hist = fitted_hist,
+    prediction = pred_out,
+    plot = plt
+  )
+}
+
+# Contoh penggunaan
+result_jht <- analyze_jht_complete(data_JHT, verbose = TRUE)
+```
+
+Simulasi dengan model terbaik dari Kasus dan Severity
+```{r}
+# ======================================================
+# UTILITAS SIMULASI UNTUK SEMUA MODEL FREKUENSI
+# ======================================================
+
+.robust_get_severity <- function(prefix, program) {
+  nm_try <- c(paste0(prefix, program), paste0(prefix, program, " 2015-2023.csv"))
+  for (nm in nm_try) if (exists(nm, envir = .GlobalEnv)) return(get(nm, envir = .GlobalEnv))
+  stop("Objek ", paste(nm_try, collapse=" / "), " tidak ditemukan. Jalankan fit_exposure_models() dulu.")
+}
+
+.simulate_severity_composite <- function(program_name, freq_sim, n_sims = length(freq_sim)) {
+  # Ambil objek severity
+  top3_tbl  <- .robust_get_severity("SEV_TOP3_", program_name)
+  params_ls <- .robust_get_severity("SEV_PARAMS_", program_name)
+  rgens     <- .robust_get_severity("SEV_RGENS_", program_name)
+  
+  cat("Available severity models:", paste(top3_tbl$Model, collapse = ", "), "\n")
+  
+  # Simulasi untuk setiap model severity
+  per_model_results <- list()
+  per_model_summary <- list()
+  
+  for (i in seq_len(nrow(top3_tbl))) {
+    mod <- top3_tbl$Model[i]
+    params <- .get_parameters(mod, params_ls)
+    rfn <- rgens[[mod]]
+    
+    if (is.null(rfn) || is.null(params)) {
+      warning("Skip model ", mod, " - parameters or generator not available")
+      next
+    }
+    
+    cat("Simulating", mod, "with params:", paste(names(params), "=", round(unlist(params), 2), collapse = ", "), "\n")
+    
+    # PERBAIKAN: Gunakan approach yang lebih aman
+    totals <- numeric(n_sims)
+    
+    for (j in 1:n_sims) {
+      n_claims <- freq_sim[j]
+      if (n_claims > 0) {
+        # Generate individual claims menggunakan parameter yang tepat
+        if (mod == "Lognormal") {
+          individual_claims <- rlnorm(n_claims, meanlog = params[["meanlog"]], sdlog = params[["sdlog"]])
+        } else if (mod == "Gamma") {
+          individual_claims <- rgamma(n_claims, shape = params[["shape"]], rate = params[["rate"]])
+        } else if (mod == "Weibull") {
+          individual_claims <- rweibull(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "Loglogistic") {
+          individual_claims <- actuar::rllogis(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "GenGamma") {
+          individual_claims <- flexsurv::rgengamma(n_claims, mu = params[["mu"]], sigma = params[["sigma"]], Q = params[["Q"]])
+        } else if (mod == "BurrXII") {
+          individual_claims <- actuar::rburr(n_claims, shape1 = params[["shape1"]], shape2 = params[["shape2"]], scale = params[["scale"]])
+        } else if (mod == "Pareto") {
+          individual_claims <- actuar::rpareto(n_claims, shape = params[["shape"]], scale = params[["scale"]])
+        } else if (mod == "InvGaussian") {
+          individual_claims <- statmod::rinvgauss(n_claims, mean = params[["mean"]], shape = params[["shape"]])
+        } else {
+          warning("Unknown model:", mod)
+          individual_claims <- 0
+        }
+        totals[j] <- sum(individual_claims)
+      } else {
+        totals[j] <- 0
+      }
+    }
+    
+    # Simpan hasil detail
+    df_res <- tibble::tibble(
+      sim_id = seq_len(n_sims), 
+      freq_simulated = freq_sim, 
+      total_claim = totals
+    )
+    per_model_results[[mod]] <- df_res
+    
+    # Simpan summary
+    per_model_summary[[mod]] <- tibble::tibble(
+      Program = program_name,
+      Severity_Model = mod,
+      Severity_AIC = top3_tbl$AIC[i],
+      Mean_Freq = mean(freq_sim),
+      SD_Freq = sd(freq_sim),
+      Mean_Total_Claim = mean(totals),
+      Variance_Total_Claim = var(totals),
+      SD_Total_Claim = sd(totals),
+      P50_Total_Claim = median(totals),
+      P95_Total_Claim = unname(quantile(totals, 0.95)),
+      P99_Total_Claim = unname(quantile(totals, 0.99))
+    )
+  }
+  
+  if (length(per_model_summary) == 0) {
+    stop("Semua model Top-3 severity gagal divalidasi/disimulasi untuk program ", program_name)
+  }
+  
+  list(
+    detailed_results = per_model_results,
+    summary_stats = dplyr::bind_rows(per_model_summary)
+  )
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL GAUSSIAN LOG-LINK (m_lm_2)
+# ======================================================
+
+simulate_frequency_lm <- function(data_df, program_name,
+                                  train_years = 2015:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000, 
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Gaussian dengan log-link
+  m_lm_2 <- glm(Kasus ~ Tahun_c + offset(log(Peserta_aktif)),
+                family = gaussian(link = "log"), 
+                data = df_train)
+  
+  # Prediksi untuk tahun target
+  pred_link <- predict(m_lm_2, newdata = df_predict, type = "link", se.fit = TRUE)
+  eta_hat <- as.numeric(pred_link$fit)
+  se_eta <- as.numeric(pred_link$se.fit)
+  sigma_residual <- sigma(m_lm_2)
+  
+  # Simulasi frekuensi dengan uncertainty parameter
+  set.seed(seed)
+  
+  # PERBAIKAN KRITIS: Gabungkan parameter uncertainty dan process uncertainty
+  # 1. Draw parameter uncertainty
+  eta_sim <- rnorm(n_sims, mean = eta_hat, sd = se_eta)
+  
+  # 2. Draw process uncertainty dan transform ke response scale
+  mean_sim <- exp(eta_sim)
+  freq_sim <- rpois(n_sims, lambda = mean_sim)
+  
+  # Validasi dan batasi outliers
+  freq_sim <- pmin(freq_sim, quantile(freq_sim, 0.999))
+  
+  cat("PERBAIKAN: Simulasi Gaussian dengan process uncertainty\n")
+  cat("Point prediction:", round(exp(eta_hat)), "\n")
+  cat("Simulated mean:", round(mean(freq_sim)), "SD:", round(sd(freq_sim)), "\n")
+  cat("Sigma residual:", round(sigma_residual), "\n")
+  
+  return(list(
+    frequency_model = m_lm_2,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      eta_hat = eta_hat,
+      mu_2024 = exp(eta_hat),
+      sigma_residual = sigma_residual,
+      se_eta = se_eta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# SIMULASI UNTUK MODEL NEGATIVE BINOMIAL (m_nb)
+# ======================================================
+
+simulate_frequency_nb <- function(data_df, program_name,
+                                  train_years = 2015:2023,
+                                  predict_year = 2024,
+                                  n_sims = 1000,
+                                  seed = 123) {
+  
+  # Persiapan data
+  df <- data_df %>%
+    dplyr::select(Tahun, Kasus, Peserta_aktif) %>%
+    arrange(Tahun)
+  
+  df_train <- df %>% dplyr::filter(Tahun %in% train_years)
+  df_predict <- df %>% dplyr::filter(Tahun == predict_year)
+  
+  base_year <- min(df_train$Tahun)
+  df_train <- df_train %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  df_predict <- df_predict %>% dplyr::mutate(Tahun_c = Tahun - base_year)
+  
+  # Fit model Negative Binomial
+  m_nb <- MASS::glm.nb(Kasus ~ Tahun_c + offset(log(Peserta_aktif)), data = df_train)
+  
+  # Prediksi mean untuk 2024
+  mu_2024 <- as.numeric(predict(m_nb, newdata = df_predict, type = "response"))
+  theta <- m_nb$theta
+  
+  # Simulasi frekuensi dari Negative Binomial
+  set.seed(seed)
+  freq_sim <- rnbinom(n = n_sims, size = theta, mu = mu_2024)
+  
+  return(list(
+    frequency_model = m_nb,
+    frequency_simulated = freq_sim,
+    frequency_params = list(
+      mu_2024 = mu_2024,
+      theta = theta,
+      n_sims = n_sims
+    )
+  ))
+}
+
+# ======================================================
+# FUNGSI UTAMA: SIMULASI KOMPOSIT LENGKAP
+# ======================================================
+
+simulate_composite_analysis <- function(data_df, program_name,
+                                       frequency_models = c("lm", "nb"),
+                                       n_sims = 1000,
+                                       seed = 123) {
+  
+  results <- list()
+  
+  # Simulasi untuk setiap model frekuensi
+  for (freq_model in frequency_models) {
+    cat("=== SIMULASI MODEL FREKUENSI:", toupper(freq_model), "===\n")
+    
+    if (freq_model == "lm") {
+      freq_result <- simulate_frequency_lm(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Gaussian_LogLink"
+    } else if (freq_model == "nb") {
+      freq_result <- simulate_frequency_nb(
+        data_df, program_name, n_sims = n_sims, seed = seed
+      )
+      model_name <- "Negative_Binomial"
+    } else {
+      stop("Model frekuensi tidak dikenali: ", freq_model)
+    }
+    
+    # Simulasi severity composite
+    severity_result <- .simulate_severity_composite(
+      program_name, freq_result$frequency_simulated, n_sims
+    )
+    
+    # Gabungkan hasil
+    results[[model_name]] <- list(
+      frequency_model = freq_result$frequency_model,
+      frequency_simulated = freq_result$frequency_simulated,
+      frequency_params = freq_result$frequency_params,
+      severity_results = severity_result$detailed_results,
+      severity_summary = severity_result$summary_stats,
+      composite_summary = severity_result$summary_stats %>%
+        mutate(
+          Frequency_Model = model_name,
+          Expected_Total_Claim = Mean_Total_Claim,
+          Variance_Total_Claim = Variance_Total_Claim
+        )
+    )
+    
+    cat("Selesai simulasi untuk model", model_name, "\n\n")
+  }
+  
+  return(results)
+}
+
+# ======================================================
+# ANALISIS HASIL SIMULASI
+# ======================================================
+
+analyze_simulation_results <- function(simulation_results) {
+  
+  # Ekstrak semua summary
+  all_summaries <- list()
+  
+  for (model_name in names(simulation_results)) {
+    model_result <- simulation_results[[model_name]]
+    
+    for (severity_model in names(model_result$severity_results)) {
+      severity_data <- model_result$severity_results[[severity_model]]
+      
+      total_claims <- severity_data$total_claim
+      
+      summary_row <- tibble::tibble(
+        Frequency_Model = model_name,
+        Severity_Model = severity_model,
+        N_Simulations = length(total_claims),
+        Expected_Frequency = mean(severity_data$freq_simulated),
+        Expected_Total_Claim = mean(total_claims),
+        Variance_Total_Claim = var(total_claims),
+        SD_Total_Claim = sd(total_claims),
+        CV_Total_Claim = sd(total_claims) / mean(total_claims),
+        P05_Total_Claim = quantile(total_claims, 0.05),
+        P50_Total_Claim = median(total_claims),
+        P95_Total_Claim = quantile(total_claims, 0.95),
+        P99_Total_Claim = quantile(total_claims, 0.99),
+        Min_Total_Claim = min(total_claims),
+        Max_Total_Claim = max(total_claims)
+      )
+      
+      all_summaries[[paste(model_name, severity_model)]] <- summary_row
+    }
+  }
+  
+  final_summary <- dplyr::bind_rows(all_summaries)
+  
+  # Tampilkan hasil
+  cat("=== SIMULATION VALIDATION ===\n")
+  cat("Number of simulations per model:", length(simulation_results[[1]]$severity_results[[1]]$total_claim), "\n")
+  cat("Models compared:", paste(names(simulation_results), collapse = ", "), "\n")
+  print(final_summary)
+  
+  # Visualisasi distribusi total klaim
+  plot_data <- purrr::map_dfr(names(simulation_results), function(freq_model) {
+    purrr::map_dfr(names(simulation_results[[freq_model]]$severity_results), function(sev_model) {
+      data <- simulation_results[[freq_model]]$severity_results[[sev_model]]
+      tibble(
+        Frequency_Model = freq_model,
+        Severity_Model = sev_model,
+        Total_Claim = data$total_claim
+      )
+    })
+  })
+  
+  p <- ggplot(plot_data, aes(x = Total_Claim, fill = Frequency_Model)) +
+    geom_density(alpha = 0.6) +
+    facet_wrap(~Severity_Model, scales = "free") +
+    labs(
+      title = "Distribusi Total Klaim berdasarkan Model",
+      x = "Total Klaim (Juta Rupiah)",
+      y = "Density"
+    ) +
+    theme_minimal()
+  
+  print(p)
+  
+  return(list(
+    summary_table = final_summary,
+    plot_data = plot_data
+  ))
+}
+
+# ======================================================
+# CONTOH PENGGUNAAN
+# ======================================================
+
+# Jalankan simulasi komposit untuk kedua model frekuensi
+composite_results <- simulate_composite_analysis(
+  data_df = data_JHT,
+  program_name = "JHT",
+  frequency_models = c("lm", "nb"),  # Model terbaik dan kedua terbaik
+  n_sims = 1000,
+  seed = 123
+)
+
+# Analisis hasil
+analysis_results <- analyze_simulation_results(composite_results)
+
+# Akses hasil detail
+cat("\n=== DETAIL HASIL SIMULASI ===\n")
+
+# Untuk model Gaussian Log-Link
+cat("\nModel Frekuensi Terbaik (Gaussian Log-Link):\n")
+print(composite_results$Gaussian_LogLink$composite_summary)
+
+# Untuk model Negative Binomial  
+cat("\nModel Frekuensi Kedua Terbaik (Negative Binomial):\n")
+print(composite_results$Negative_Binomial$composite_summary)
+
+# Simpan hasil untuk analisis lebih lanjut
+final_comparison <- analysis_results$summary_table %>%
+  arrange(Frequency_Model, Expected_Total_Claim)
+
+print(final_comparison)
+```
